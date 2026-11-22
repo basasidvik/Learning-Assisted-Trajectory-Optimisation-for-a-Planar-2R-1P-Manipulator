@@ -1,0 +1,4 @@
+{"attempt": 361, "path_family": "bezier", "solver": {"reason": "warm_start_ik_failed"}}
+{"attempt": 449, "path_family": "bezier", "solver": {"reason": "warm_start_ik_failed"}}
+{"attempt": 564, "path_family": "sine", "solver": {"reason": "warm_start_ik_failed"}}
+{"attempt": 622, "path_family": "sine", "solver": {"success": false, "status": 8, "message": "Positive directional derivative for linesearch", "iterations": 27, "objective": 8.568073892389888}}
