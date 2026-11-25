@@ -1,16 +1,37 @@
 #!/usr/bin/env python3
-"""Generate labelled, constrained trajectories for a planar 2R--1P arm.
+"""Generate labelled, constrained rest-to-rest trajectories for a planar 2R--1P arm.
 
-The generator is intentionally solver-first: it samples a scenario, creates a
-Cartesian path, and labels it only when a constrained optimiser and an
-independent validator agree that the trajectory is feasible.  The saved
-trajectories are suitable labels for a pointwise or sequence NN proposal
-model; they are not NN outputs themselves.
+The generator is solver-first: it samples a scenario, creates a Cartesian path,
+and keeps it only when a constrained optimiser and an independent validator
+agree that the trajectory is feasible.  The saved trajectories are labels for a
+pointwise or sequence NN proposal model; they are not NN outputs.
+
+Problem solved for every sample (see document.txt)
+--------------------------------------------------
+* The start configuration ``q_0`` is fixed (the robot's current state).
+* The goal is a Cartesian *position*.  The final configuration ``q_N`` is a
+  decision variable, so the optimiser chooses the most efficient final
+  posture (``--fix-goal`` restores a fixed final configuration).
+* Motion is rest-to-rest: the robot is at rest before ``t = 0`` and after
+  ``t = T``.  The path is time-scaled with a quintic (minimum-jerk) profile
+  so the Cartesian speed is zero at both ends, and the start-up and stopping
+  accelerations are constrained like every interior acceleration.
+
+Output (plain CSV, opens directly in Excel / pandas)
+----------------------------------------------------
+``samples.csv``        one row per accepted trajectory (start, goal, final
+                       state, solver and validation metrics).
+``trajectories.csv``   one row per waypoint: sample_id, k, t, x_d, y_d,
+                       theta1, theta2, l2.
+``failures.csv``       one row per rejected attempt, with its start state,
+                       goal and reason.
+``failure_paths.csv``  the Cartesian path of each rejected attempt.
+``config.json``        the exact generation settings.
 
 Examples
 --------
-python3 data_generator.py generate --output data/generated --samples 500
-python3 data_generator.py inspect --output data/generated
+python3 data_generator.py generate --output data/generated_v2 --samples 500 --workers 8
+python3 data_generator.py inspect --output data/generated_v2
 
 Dependencies: numpy, scipy
 """
@@ -18,16 +39,20 @@ Dependencies: numpy, scipy
 from __future__ import annotations
 
 import argparse
+import csv
 import json
+import sys
+from concurrent.futures import ProcessPoolExecutor
 from dataclasses import asdict, dataclass, field
 from pathlib import Path
-from typing import Any
+from typing import Any, Callable
 
 import numpy as np
 from scipy.optimize import Bounds, least_squares, minimize
 
 
 Array = np.ndarray
+DATASET_VERSION = 2
 
 
 @dataclass
@@ -66,9 +91,19 @@ class GenerationConfig:
     solver_maxiter: int = 500
     tracking_tolerance: float = 1e-5
     constraint_tolerance: float = 2e-5
+    fix_goal: bool = False
+    dataset_version: int = DATASET_VERSION
     robot: RobotConfig = field(default_factory=RobotConfig)
     weights: ObjectiveWeights = field(default_factory=ObjectiveWeights)
 
+
+# Settings that may change between resumed runs without changing the data.
+_RESUMABLE_KEYS = {"samples", "max_attempts"}
+
+
+# --------------------------------------------------------------------------
+# Kinematics
+# --------------------------------------------------------------------------
 
 def forward_kinematics(q: Array, l1: float) -> Array:
     """Return XY position(s) for q shaped (..., 3)."""
@@ -81,24 +116,60 @@ def forward_kinematics(q: Array, l1: float) -> Array:
 
 
 def jacobian(q: Array, l1: float) -> Array:
-    """Analytical 2 x 3 position Jacobian."""
-    t1, t2, l2 = np.asarray(q, dtype=float)
-    phi = t1 + t2
-    return np.array([
-        [-l1 * np.sin(t1) - l2 * np.sin(phi), -l2 * np.sin(phi), np.cos(phi)],
-        [l1 * np.cos(t1) + l2 * np.cos(phi), l2 * np.cos(phi), np.sin(phi)],
-    ])
+    """Analytical 2 x 3 position Jacobian; q may be (3,) or (n, 3)."""
+    q = np.asarray(q, dtype=float)
+    t1, l2 = q[..., 0], q[..., 2]
+    phi = q[..., 0] + q[..., 1]
+    s1, c1, sp, cp = np.sin(t1), np.cos(t1), np.sin(phi), np.cos(phi)
+    row_x = np.stack((-l1 * s1 - l2 * sp, -l2 * sp, cp), axis=-1)
+    row_y = np.stack((l1 * c1 + l2 * cp, l2 * cp, sp), axis=-1)
+    return np.stack((row_x, row_y), axis=-2)
+
+
+def condition_numbers(q: Array, robot: RobotConfig) -> Array:
+    """Condition number of the scaled task Jacobian for every configuration in q (n, 3)."""
+    _, _, _, _, scale = robot.arrays()
+    singular_values = np.linalg.svd(jacobian(np.atleast_2d(q), robot.l1) * scale,
+                                    compute_uv=False)
+    return singular_values[:, 0] / np.maximum(singular_values[:, -1], 1e-12)
 
 
 def conditioning(q: Array, robot: RobotConfig) -> float:
-    """Condition number of the scaled task Jacobian."""
-    _, _, _, _, scale = robot.arrays()
-    singular_values = np.linalg.svd(jacobian(q, robot.l1) @ np.diag(scale), compute_uv=False)
-    return float(singular_values[0] / max(singular_values[-1], 1e-12))
+    """Condition number of the scaled task Jacobian at one configuration."""
+    return float(condition_numbers(np.asarray(q, dtype=float)[None, :], robot)[0])
 
+
+# --------------------------------------------------------------------------
+# Rest-to-rest finite differences
+# --------------------------------------------------------------------------
+
+def velocities(q: Array, dt: float) -> Array:
+    """Velocities between consecutive waypoints, shape (n-1, 3)."""
+    return np.diff(q, axis=0) / dt
+
+
+def rest_accelerations(q: Array, dt: float) -> Array:
+    """Accelerations at every waypoint, assuming the robot is at rest before q_0 and after q_N.
+
+    The trajectory is padded with a held copy of each endpoint, so row 0 is the
+    start-up acceleration (q_1 - q_0)/dt^2 and row n-1 is the stopping
+    acceleration (q_{N-1} - q_N)/dt^2.  Shape (n, 3).
+    """
+    padded = np.vstack((q[:1], q, q[-1:]))
+    return (padded[2:] - 2.0 * padded[1:-1] + padded[:-2]) / dt ** 2
+
+
+# --------------------------------------------------------------------------
+# Scenario sampling
+# --------------------------------------------------------------------------
 
 def _sample_endpoints(rng: np.random.Generator, robot: RobotConfig) -> tuple[Array, Array]:
-    """Sample nearby interior configurations so finite motion limits are realistic."""
+    """Sample a start configuration and a nearby reference goal configuration.
+
+    The reference goal only defines a goal position that is guaranteed to be
+    reachable; unless ``fix_goal`` is set, the optimiser chooses the final
+    configuration itself.
+    """
     q_min, q_max, _, _, _ = robot.arrays()
     margin = 0.12 * (q_max - q_min)
     start = rng.uniform(q_min + margin, q_max - margin)
@@ -107,63 +178,84 @@ def _sample_endpoints(rng: np.random.Generator, robot: RobotConfig) -> tuple[Arr
     return start, goal
 
 
-def make_cartesian_path(start_xy: Array, goal_xy: Array, n: int, rng: np.random.Generator) -> tuple[Array, str]:
-    """Create line, arc-like Bezier, or sinusoidal paths with fixed endpoints."""
+def time_scaling(n: int) -> Array:
+    """Quintic (minimum-jerk) progress s(t) in [0, 1] with zero velocity and acceleration at both ends."""
     t = np.linspace(0.0, 1.0, n)
+    return 10.0 * t ** 3 - 15.0 * t ** 4 + 6.0 * t ** 5
+
+
+def make_cartesian_path(start_xy: Array, goal_xy: Array, n: int, rng: np.random.Generator) -> tuple[Array, str]:
+    """Create a rest-to-rest line, arc-like Bezier, or sinusoidal path with fixed endpoints."""
+    s = time_scaling(n)
     chord = goal_xy - start_xy
     length = float(np.linalg.norm(chord))
     if length < 1e-9:
         return np.repeat(start_xy[None, :], n, axis=0), "stationary"
     normal = np.array([-chord[1], chord[0]]) / length
     family = rng.choice(["line", "bezier", "sine"], p=[0.35, 0.35, 0.30]).item()
-    line = start_xy[None, :] + t[:, None] * chord
+    line = start_xy[None, :] + s[:, None] * chord
     maximum_amplitude = min(0.25, 0.55 * length)
     # Short endpoint moves still need a valid, proportionally small curve.
     amplitude = rng.uniform(0.15 * maximum_amplitude, maximum_amplitude) * rng.choice([-1.0, 1.0])
     if family == "line":
         return line, family
     if family == "sine":
-        return line + (amplitude * np.sin(np.pi * t))[:, None] * normal, family
+        return line + (amplitude * np.sin(np.pi * s))[:, None] * normal, family
     # Cubic Bezier, with two equal lateral control offsets. Endpoints are exact.
     control_1 = start_xy + chord / 3.0 + amplitude * normal
     control_2 = start_xy + 2.0 * chord / 3.0 + amplitude * normal
-    path = ((1 - t) ** 3)[:, None] * start_xy
-    path += (3 * (1 - t) ** 2 * t)[:, None] * control_1
-    path += (3 * (1 - t) * t ** 2)[:, None] * control_2
-    path += (t ** 3)[:, None] * goal_xy
+    path = ((1 - s) ** 3)[:, None] * start_xy
+    path += (3 * (1 - s) ** 2 * s)[:, None] * control_1
+    path += (3 * (1 - s) * s ** 2)[:, None] * control_2
+    path += (s ** 3)[:, None] * goal_xy
     return path, family
 
 
-def _project_waypoints(path_xy: Array, q_start: Array, q_goal: Array, robot: RobotConfig) -> Array | None:
-    """Build a tracking-feasible warm start by projecting each waypoint to IK."""
+# --------------------------------------------------------------------------
+# Optimisation
+# --------------------------------------------------------------------------
+
+def _warm_start(path_xy: Array, q_start: Array, q_goal: Array, cfg: GenerationConfig) -> Array | None:
+    """Build a tracking-feasible initial guess by projecting each waypoint to IK.
+
+    With a free goal, each waypoint is regularised towards the previous
+    solution (continuation from the start state), so the guess stays on the
+    start configuration's branch.  With a fixed goal, waypoints are
+    regularised towards the joint-space interpolation between start and goal.
+    """
+    robot = cfg.robot
     q_min, q_max, _, _, scale = robot.arrays()
     n = len(path_xy)
-    guess = np.linspace(q_start, q_goal, n)
+    interpolation = np.linspace(q_start, q_goal, n)
     result = np.empty((n, 3), dtype=float)
-    result[0], result[-1] = q_start, q_goal
-    for k in range(1, n - 1):
-        target, reference = path_xy[k], guess[k]
+    result[0] = q_start
+    last = n - 1
+    if cfg.fix_goal:
+        result[-1] = q_goal
+        last = n - 2
+    for k in range(1, last + 1):
+        target = path_xy[k]
+        reference = interpolation[k] if cfg.fix_goal else result[k - 1]
 
         def residual(q: Array) -> Array:
             # Position is strongly prioritised; the second term picks a continuous branch.
             return np.r_[30.0 * (forward_kinematics(q, robot.l1) - target), 0.03 * (q - reference) * scale]
 
-        fit = least_squares(residual, reference, bounds=(q_min, q_max), max_nfev=160)
+        fit = least_squares(residual, np.clip(reference, q_min, q_max), bounds=(q_min, q_max), max_nfev=160)
         if np.linalg.norm(forward_kinematics(fit.x, robot.l1) - target) > 3e-5:
             return None
         result[k] = fit.x
     return result
 
 
-def _objective(flat_q: Array, n: int, robot: RobotConfig, weights: ObjectiveWeights) -> float:
-    q = flat_q.reshape(n, 3)
-    _, _, _, _, scale = robot.arrays()
+def trajectory_cost(q: Array, robot: RobotConfig, weights: ObjectiveWeights) -> float:
+    """Weighted effort + smoothness (incl. start/stop) + conditioning + joint-limit cost."""
+    q_min, q_max, _, _, scale = robot.arrays()
     dq = np.diff(q, axis=0) * scale
-    d2q = (q[2:] - 2.0 * q[1:-1] + q[:-2]) * scale
+    d2q = rest_accelerations(q, 1.0) * scale
     effort = float(np.sum(dq * dq))
     smoothness = float(np.sum(d2q * d2q))
-    condition_penalty = sum(max(0.0, conditioning(qk, robot) - weights.condition_target) ** 2 for qk in q)
-    q_min, q_max, _, _, _ = robot.arrays()
+    condition_penalty = float(np.sum(np.maximum(0.0, condition_numbers(q, robot) - weights.condition_target) ** 2))
     midpoint, half_range = (q_min + q_max) / 2.0, (q_max - q_min) / 2.0
     # A bounded soft penalty keeps the solver away from limits without singular barriers.
     limit_penalty = float(np.sum(((q - midpoint) / half_range) ** 8))
@@ -171,38 +263,51 @@ def _objective(flat_q: Array, n: int, robot: RobotConfig, weights: ObjectiveWeig
             weights.conditioning * condition_penalty + weights.limits * limit_penalty)
 
 
-def solve_trajectory(path_xy: Array, q_start: Array, q_goal: Array, cfg: GenerationConfig) -> tuple[Array | None, dict[str, Any]]:
-    """Solve the full constrained trajectory problem and return solver diagnostics."""
+def solve_trajectory(path_xy: Array, q_start: Array, q_goal: Array,
+                     cfg: GenerationConfig) -> tuple[Array | None, dict[str, Any]]:
+    """Solve the rest-to-rest constrained trajectory problem and return solver diagnostics.
+
+    ``q_start`` is always fixed.  ``q_goal`` is fixed only when ``cfg.fix_goal``
+    is set; otherwise it is used only for reachability and the final
+    configuration is optimised subject to reaching ``path_xy[-1]``.
+    """
     robot, weights = cfg.robot, cfg.weights
     q_min, q_max, v_max, a_max, _ = robot.arrays()
     n = len(path_xy)
-    initial = _project_waypoints(path_xy, q_start, q_goal, robot)
+    initial = _warm_start(path_xy, q_start, q_goal, cfg)
     if initial is None:
         return None, {"reason": "warm_start_ik_failed"}
 
-    def equality(flat_q: Array) -> Array:
-        q = flat_q.reshape(n, 3)
-        # Endpoint Cartesian constraints are implied by fixed endpoint
-        # configurations.  Omitting those redundant equations avoids a
-        # rank-deficient SLSQP equality Jacobian.
-        return np.r_[
-            (forward_kinematics(q[1:-1], robot.l1) - path_xy[1:-1]).ravel(),
-            q[0] - q_start,
-            q[-1] - q_goal,
-        ]
+    free = slice(1, n - 1) if cfg.fix_goal else slice(1, n)
+    free_count = (n - 2) if cfg.fix_goal else (n - 1)
 
-    def inequalities(flat_q: Array) -> Array:
-        q = flat_q.reshape(n, 3)
-        velocity = np.diff(q, axis=0) / robot.dt
-        acceleration = (q[2:] - 2.0 * q[1:-1] + q[:-2]) / robot.dt ** 2
+    def assemble(x: Array) -> Array:
+        q = np.empty((n, 3), dtype=float)
+        q[0] = q_start
+        if cfg.fix_goal:
+            q[-1] = q_goal
+        q[free] = x.reshape(free_count, 3)
+        return q
+
+    def objective(x: Array) -> float:
+        return trajectory_cost(assemble(x), robot, weights)
+
+    def equality(x: Array) -> Array:
+        q = assemble(x)
+        return (forward_kinematics(q[free], robot.l1) - path_xy[free]).ravel()
+
+    def inequalities(x: Array) -> Array:
+        q = assemble(x)
+        velocity = velocities(q, robot.dt)
+        acceleration = rest_accelerations(q, robot.dt)
         return np.r_[
             (v_max - velocity).ravel(), (v_max + velocity).ravel(),
             (a_max - acceleration).ravel(), (a_max + acceleration).ravel(),
         ]
 
-    bounds = Bounds(np.tile(q_min, n), np.tile(q_max, n))
+    bounds = Bounds(np.tile(q_min, free_count), np.tile(q_max, free_count))
     result = minimize(
-        _objective, initial.ravel(), args=(n, robot, weights), method="SLSQP", bounds=bounds,
+        objective, initial[free].ravel(), method="SLSQP", bounds=bounds,
         constraints=[{"type": "eq", "fun": equality}, {"type": "ineq", "fun": inequalities}],
         options={"maxiter": cfg.solver_maxiter, "ftol": 1e-9, "disp": False},
     )
@@ -211,119 +316,362 @@ def solve_trajectory(path_xy: Array, q_start: Array, q_goal: Array, cfg: Generat
         "iterations": int(getattr(result, "nit", -1)), "objective": float(result.fun),
     }
     if not result.success:
+        diagnostics["reason"] = "solver_failed"
         return None, diagnostics
-    return result.x.reshape(n, 3), diagnostics
+    return assemble(result.x), diagnostics
 
 
-def validate_trajectory(q: Array, path_xy: Array, cfg: GenerationConfig) -> tuple[bool, dict[str, float]]:
-    """Independent post-solve validation; never use solver success as proof of feasibility."""
+def validate_trajectory(q: Array, path_xy: Array, cfg: GenerationConfig,
+                        q_start: Array | None = None, q_goal: Array | None = None) -> tuple[bool, dict[str, float]]:
+    """Independent post-solve validation; never use solver success as proof of feasibility.
+
+    Checks Cartesian tracking at every waypoint (including the goal), joint
+    bounds, velocity limits, rest-to-rest acceleration limits (including
+    start-up and stopping), and, when given, the fixed start/goal states.
+    """
+    q = np.asarray(q, dtype=float)
     q_min, q_max, v_max, a_max, _ = cfg.robot.arrays()
     tracking_error = np.linalg.norm(forward_kinematics(q, cfg.robot.l1) - path_xy, axis=1)
-    velocity = np.diff(q, axis=0) / cfg.robot.dt
-    acceleration = (q[2:] - 2.0 * q[1:-1] + q[:-2]) / cfg.robot.dt ** 2
+    velocity = velocities(q, cfg.robot.dt)
+    acceleration = rest_accelerations(q, cfg.robot.dt)
     bound_violation = max(float(np.max(q_min - q)), float(np.max(q - q_max)), 0.0)
-    velocity_violation = max(float(np.max(np.abs(velocity) - v_max)), 0.0)
+    velocity_violation = max(float(np.max(np.abs(velocity) - v_max, initial=0.0)), 0.0)
     acceleration_violation = max(float(np.max(np.abs(acceleration) - a_max)), 0.0)
-    condition_numbers = np.array([conditioning(qk, cfg.robot) for qk in q])
+    boundary_acceleration = np.abs(acceleration[[0, -1]]) / a_max
+    start_error = float(np.max(np.abs(q[0] - q_start))) if q_start is not None else 0.0
+    goal_error = (float(np.max(np.abs(q[-1] - q_goal)))
+                  if (q_goal is not None and cfg.fix_goal) else 0.0)
+    kappa = condition_numbers(q, cfg.robot)
     metrics = {
         "max_tracking_error": float(np.max(tracking_error)),
         "max_bound_violation": bound_violation,
         "max_velocity_violation": velocity_violation,
         "max_acceleration_violation": acceleration_violation,
-        "max_condition_number": float(np.max(condition_numbers)),
-        "mean_condition_number": float(np.mean(condition_numbers)),
+        "max_boundary_acceleration_ratio": float(np.max(boundary_acceleration)),
+        "start_state_error": start_error,
+        "goal_state_error": goal_error,
+        "max_condition_number": float(np.max(kappa)),
+        "mean_condition_number": float(np.mean(kappa)),
     }
     feasible = (metrics["max_tracking_error"] <= cfg.tracking_tolerance and
                 bound_violation <= cfg.constraint_tolerance and
                 velocity_violation <= cfg.constraint_tolerance and
-                acceleration_violation <= cfg.constraint_tolerance)
+                acceleration_violation <= cfg.constraint_tolerance and
+                start_error <= cfg.constraint_tolerance and
+                goal_error <= cfg.constraint_tolerance)
     return feasible, metrics
 
 
-def _json_default(value: Any) -> Any:
-    if isinstance(value, np.generic):
-        return value.item()
-    if isinstance(value, np.ndarray):
-        return value.tolist()
-    raise TypeError(f"Cannot serialise {type(value).__name__}")
+def generate_candidate(attempt: int, cfg: GenerationConfig) -> dict[str, Any]:
+    """Create, solve, and validate one deterministic candidate scenario.
+
+    This function has no filesystem side effects, so it is safe to execute in
+    a worker process. The parent process is the only writer of dataset files.
+    """
+    rng = np.random.default_rng(np.random.SeedSequence([cfg.seed, attempt]))
+    q_start, q_goal = _sample_endpoints(rng, cfg.robot)
+    path_xy, path_family = make_cartesian_path(
+        forward_kinematics(q_start, cfg.robot.l1), forward_kinematics(q_goal, cfg.robot.l1),
+        cfg.waypoints, rng,
+    )
+    record: dict[str, Any] = {"attempt": attempt, "path_family": path_family,
+                              "q_start": q_start, "q_goal": q_goal, "path_xy": path_xy}
+    q, solver = solve_trajectory(path_xy, q_start, q_goal, cfg)
+    record["solver"] = solver
+    if q is None:
+        record["kind"] = "solver_failure"
+        return record
+    valid, metrics = validate_trajectory(q, path_xy, cfg, q_start, q_goal)
+    record["metrics"] = metrics
+    record["q_trajectory"] = q
+    record["kind"] = "accepted" if valid else "validation_failure"
+    return record
 
 
-def _largest_recorded_attempt(*records: Path) -> int:
-    """Return the largest attempt id already present in JSONL audit files."""
-    largest = 0
-    for record_file in records:
-        if not record_file.exists():
-            continue
-        for line in record_file.read_text(encoding="utf-8").splitlines():
-            try:
-                largest = max(largest, int(json.loads(line).get("attempt", 0)))
-            except (ValueError, json.JSONDecodeError):
-                # A partially written audit line must not stop a resumable run.
+# --------------------------------------------------------------------------
+# CSV storage
+# --------------------------------------------------------------------------
+
+METRIC_COLUMNS = [
+    "max_tracking_error", "max_bound_violation", "max_velocity_violation",
+    "max_acceleration_violation", "max_boundary_acceleration_ratio",
+    "start_state_error", "goal_state_error", "max_condition_number", "mean_condition_number",
+]
+SAMPLE_COLUMNS = [
+    "sample_id", "attempt", "path_family", "waypoints", "dt", "duration",
+    "start_theta1", "start_theta2", "start_l2", "start_x", "start_y",
+    "goal_x", "goal_y", "final_theta1", "final_theta2", "final_l2",
+    "path_length", "solver_objective", "solver_iterations", *METRIC_COLUMNS,
+]
+TRAJECTORY_COLUMNS = ["sample_id", "k", "t", "x_d", "y_d", "theta1", "theta2", "l2"]
+FAILURE_COLUMNS = [
+    "attempt", "path_family", "kind", "reason", "solver_message",
+    "start_theta1", "start_theta2", "start_l2", "start_x", "start_y", "goal_x", "goal_y",
+    *METRIC_COLUMNS,
+]
+FAILURE_PATH_COLUMNS = ["attempt", "k", "x_d", "y_d"]
+
+
+class DatasetFiles:
+    def __init__(self, output: Path) -> None:
+        self.output = output
+        self.config = output / "config.json"
+        self.samples = output / "samples.csv"
+        self.trajectories = output / "trajectories.csv"
+        self.failures = output / "failures.csv"
+        self.failure_paths = output / "failure_paths.csv"
+
+
+def _read_rows(path: Path, columns: list[str]) -> tuple[list[dict[str, str]], bool]:
+    """Read complete rows; return (rows, damaged) where damaged means a row had to be dropped."""
+    if not path.exists() or path.stat().st_size == 0:
+        return [], False
+    rows: list[dict[str, str]] = []
+    damaged = False
+    with path.open(newline="", encoding="utf-8") as handle:
+        reader = csv.reader(handle)
+        header = next(reader, None)
+        if header != columns:
+            raise RuntimeError(f"{path} has unexpected columns; use a new --output directory.")
+        for values in reader:
+            if len(values) != len(columns) or any(v == "" for v in values[:2]):
+                damaged = True  # partially written line from an interrupted run
                 continue
-    return largest
+            rows.append(dict(zip(columns, values)))
+    return rows, damaged
 
 
-def generate_dataset(output: Path, cfg: GenerationConfig) -> None:
-    """Generate ``cfg.samples`` accepted examples; existing examples are preserved."""
-    accepted_dir, rejected_dir = output / "accepted", output / "rejected"
-    accepted_dir.mkdir(parents=True, exist_ok=True)
-    rejected_dir.mkdir(parents=True, exist_ok=True)
-    (output / "config.json").write_text(json.dumps(asdict(cfg), indent=2), encoding="utf-8")
-    existing = sorted(accepted_dir.glob("trajectory_*.npz"))
-    manifest = output / "manifest.jsonl"
-    failures = output / "failures.jsonl"
-    accepted = len(existing)
-    previous_attempt = _largest_recorded_attempt(manifest, failures)
+def _rewrite(path: Path, columns: list[str], rows: list[dict[str, str]]) -> None:
+    temporary = path.with_suffix(".tmp")
+    with temporary.open("w", newline="", encoding="utf-8") as handle:
+        writer = csv.DictWriter(handle, fieldnames=columns)
+        writer.writeheader()
+        writer.writerows(rows)
+    temporary.replace(path)
+
+
+def _append(path: Path, columns: list[str], rows: list[dict[str, Any]]) -> None:
+    new_file = not path.exists() or path.stat().st_size == 0
+    with path.open("a", newline="", encoding="utf-8") as handle:
+        writer = csv.DictWriter(handle, fieldnames=columns)
+        if new_file:
+            writer.writeheader()
+        writer.writerows(rows)
+
+
+def _recover(files: DatasetFiles) -> tuple[int, int]:
+    """Repair an interrupted run; return (accepted samples, largest recorded attempt).
+
+    Summary rows are written last, so waypoint rows without a summary row (or
+    failure paths without a failure row) belong to an unfinished write and are
+    removed.
+    """
+    samples, damaged_s = _read_rows(files.samples, SAMPLE_COLUMNS)
+    failures, damaged_f = _read_rows(files.failures, FAILURE_COLUMNS)
+    if damaged_s:
+        _rewrite(files.samples, SAMPLE_COLUMNS, samples)
+    if damaged_f:
+        _rewrite(files.failures, FAILURE_COLUMNS, failures)
+    for index, row in enumerate(samples, start=1):
+        if int(row["sample_id"]) != index:
+            raise RuntimeError(f"{files.samples} sample_id sequence is broken at row {index}.")
+    sample_ids = {row["sample_id"] for row in samples}
+    failure_ids = {row["attempt"] for row in failures}
+    for path, columns, key, valid in (
+        (files.trajectories, TRAJECTORY_COLUMNS, "sample_id", sample_ids),
+        (files.failure_paths, FAILURE_PATH_COLUMNS, "attempt", failure_ids),
+    ):
+        rows, damaged = _read_rows(path, columns)
+        kept = [row for row in rows if row[key] in valid]
+        if damaged or len(kept) != len(rows):
+            _rewrite(path, columns, kept)
+    attempts = [int(row["attempt"]) for row in samples + failures]
+    return len(samples), max(attempts, default=0)
+
+
+def _check_config(files: DatasetFiles, cfg: GenerationConfig) -> None:
+    """Refuse to append to a directory generated with different settings."""
+    current = json.loads(json.dumps(asdict(cfg)))  # tuples -> lists, as stored on disk
+    if files.config.exists():
+        previous = json.loads(files.config.read_text(encoding="utf-8"))
+        differing = sorted(k for k in set(previous) | set(current)
+                           if k not in _RESUMABLE_KEYS and previous.get(k) != current.get(k))
+        if differing:
+            raise RuntimeError(
+                f"{files.output} was generated with different settings ({', '.join(differing)}). "
+                "Use a new --output directory so datasets are never mixed.")
+    elif any(files.output.glob("*.jsonl")) or (files.output / "accepted").exists():
+        raise RuntimeError(f"{files.output} contains an older dataset format; use a new --output directory.")
+    files.output.mkdir(parents=True, exist_ok=True)
+    files.config.write_text(json.dumps(current, indent=2), encoding="utf-8")
+
+
+def _metric_values(record: dict[str, Any]) -> dict[str, Any]:
+    metrics = record.get("metrics", {})
+    return {name: metrics.get(name, "") for name in METRIC_COLUMNS}
+
+
+def _start_goal_values(record: dict[str, Any], l1: float) -> dict[str, float]:
+    q_start, path_xy = record["q_start"], record["path_xy"]
+    start_xy = forward_kinematics(q_start, l1)
+    return {"start_theta1": q_start[0], "start_theta2": q_start[1], "start_l2": q_start[2],
+            "start_x": start_xy[0], "start_y": start_xy[1],
+            "goal_x": path_xy[-1, 0], "goal_y": path_xy[-1, 1]}
+
+
+def _persist_accepted(files: DatasetFiles, record: dict[str, Any], sample_id: int, cfg: GenerationConfig) -> None:
+    q, path_xy = record["q_trajectory"], record["path_xy"]
+    dt = cfg.robot.dt
+    _append(files.trajectories, TRAJECTORY_COLUMNS, [
+        {"sample_id": sample_id, "k": k, "t": k * dt, "x_d": path_xy[k, 0], "y_d": path_xy[k, 1],
+         "theta1": q[k, 0], "theta2": q[k, 1], "l2": q[k, 2]}
+        for k in range(len(q))
+    ])
+    summary = {
+        "sample_id": sample_id, "attempt": record["attempt"], "path_family": record["path_family"],
+        "waypoints": len(q), "dt": dt, "duration": (len(q) - 1) * dt,
+        **_start_goal_values(record, cfg.robot.l1),
+        "final_theta1": q[-1, 0], "final_theta2": q[-1, 1], "final_l2": q[-1, 2],
+        "path_length": float(np.sum(np.linalg.norm(np.diff(path_xy, axis=0), axis=1))),
+        "solver_objective": record["solver"]["objective"],
+        "solver_iterations": record["solver"]["iterations"],
+        **_metric_values(record),
+    }
+    _append(files.samples, SAMPLE_COLUMNS, [summary])  # written last: marks the sample complete
+
+
+def _persist_failure(files: DatasetFiles, record: dict[str, Any], cfg: GenerationConfig) -> None:
+    path_xy = record["path_xy"]
+    _append(files.failure_paths, FAILURE_PATH_COLUMNS, [
+        {"attempt": record["attempt"], "k": k, "x_d": path_xy[k, 0], "y_d": path_xy[k, 1]}
+        for k in range(len(path_xy))
+    ])
+    solver = record["solver"]
+    reason = "validation_failed" if record["kind"] == "validation_failure" else solver.get("reason", "")
+    _append(files.failures, FAILURE_COLUMNS, [{
+        "attempt": record["attempt"], "path_family": record["path_family"], "kind": record["kind"],
+        "reason": reason, "solver_message": solver.get("message", ""),
+        **_start_goal_values(record, cfg.robot.l1), **_metric_values(record),
+    }])
+
+
+def generate_dataset(output: Path, cfg: GenerationConfig, workers: int = 1) -> None:
+    """Generate ``cfg.samples`` accepted examples; an interrupted run resumes where it stopped."""
+    files = DatasetFiles(output)
+    _check_config(files, cfg)
+    accepted, previous_attempt = _recover(files)
+    if accepted:
+        print(f"resuming: {accepted} accepted samples, last attempt {previous_attempt}", flush=True)
     attempts_this_run = 0
 
-    while accepted < cfg.samples and attempts_this_run < cfg.max_attempts:
-        attempts_this_run += 1
-        attempt = previous_attempt + attempts_this_run
-        # Per-attempt seeding makes runs reproducible and avoids duplicates on resume.
-        rng = np.random.default_rng(np.random.SeedSequence([cfg.seed, attempt]))
-        q_start, q_goal = _sample_endpoints(rng, cfg.robot)
-        path_xy, path_family = make_cartesian_path(
-            forward_kinematics(q_start, cfg.robot.l1), forward_kinematics(q_goal, cfg.robot.l1),
-            cfg.waypoints, rng,
-        )
-        q, solver = solve_trajectory(path_xy, q_start, q_goal, cfg)
-        if q is None:
-            record = {"attempt": attempt, "path_family": path_family, "solver": solver}
-            with failures.open("a", encoding="utf-8") as handle:
-                handle.write(json.dumps(record, default=_json_default) + "\n")
-            continue
-        valid, metrics = validate_trajectory(q, path_xy, cfg)
-        if not valid:
-            record = {"attempt": attempt, "path_family": path_family, "solver": solver, "metrics": metrics}
-            with failures.open("a", encoding="utf-8") as handle:
-                handle.write(json.dumps(record, default=_json_default) + "\n")
-            continue
-
-        accepted += 1
-        metadata = {"index": accepted, "attempt": attempt, "path_family": path_family,
-                    "solver": solver, "metrics": metrics, "robot": asdict(cfg.robot)}
-        filename = accepted_dir / f"trajectory_{accepted:06d}.npz"
-        np.savez_compressed(filename, path_xy=path_xy, q_trajectory=q, q_start=q_start,
-                            q_goal=q_goal, metadata=json.dumps(metadata, default=_json_default))
-        with manifest.open("a", encoding="utf-8") as handle:
-            handle.write(json.dumps(metadata, default=_json_default) + "\n")
-        print(f"accepted {accepted}/{cfg.samples}: {filename.name} ({path_family})", flush=True)
+    workers = max(1, workers)
+    executor = ProcessPoolExecutor(max_workers=workers) if workers > 1 else None
+    try:
+        while accepted < cfg.samples and attempts_this_run < cfg.max_attempts:
+            batch_size = min(2 * workers, cfg.max_attempts - attempts_this_run)
+            attempt_ids = list(range(previous_attempt + attempts_this_run + 1,
+                                     previous_attempt + attempts_this_run + batch_size + 1))
+            attempts_this_run += batch_size
+            records = (executor.map(generate_candidate, attempt_ids, [cfg] * batch_size)
+                       if executor else (generate_candidate(a, cfg) for a in attempt_ids))
+            for record in records:
+                if accepted >= cfg.samples:
+                    break
+                if record["kind"] == "accepted":
+                    accepted += 1
+                    _persist_accepted(files, record, accepted, cfg)
+                    print(f"accepted {accepted}/{cfg.samples} (attempt {record['attempt']}, "
+                          f"{record['path_family']})", flush=True)
+                else:
+                    _persist_failure(files, record, cfg)
+    finally:
+        if executor:
+            executor.shutdown(wait=True, cancel_futures=True)
 
     if accepted < cfg.samples:
         raise RuntimeError(f"Only generated {accepted}/{cfg.samples} examples after "
                            f"{attempts_this_run} new attempts.")
 
 
-def inspect_dataset(output: Path) -> None:
-    examples = sorted((output / "accepted").glob("trajectory_*.npz"))
-    failures = output / "failures.jsonl"
-    failed_count = len(failures.read_text(encoding="utf-8").splitlines()) if failures.exists() else 0
-    print(json.dumps({"accepted_examples": len(examples), "rejected_attempts": failed_count,
-                      "location": str(output.resolve())}, indent=2))
+# --------------------------------------------------------------------------
+# Inspection: independent re-validation of the saved CSV files
+# --------------------------------------------------------------------------
+
+def _load_config(path: Path) -> GenerationConfig:
+    raw = json.loads(path.read_text(encoding="utf-8"))
+    robot = RobotConfig(**{k: tuple(v) if isinstance(v, list) else v for k, v in raw.pop("robot").items()})
+    weights = ObjectiveWeights(**raw.pop("weights"))
+    return GenerationConfig(robot=robot, weights=weights, **raw)
+
+
+def inspect_dataset(output: Path) -> bool:
+    """Re-validate every saved trajectory from the CSV files; print a JSON report; return True if clean."""
+    files = DatasetFiles(output)
+    if not files.config.exists():
+        raise RuntimeError(f"{files.config} not found; is {output} a generated dataset?")
+    cfg = _load_config(files.config)
+    samples, damaged_s = _read_rows(files.samples, SAMPLE_COLUMNS)
+    failures, damaged_f = _read_rows(files.failures, FAILURE_COLUMNS)
+    waypoints, damaged_t = _read_rows(files.trajectories, TRAJECTORY_COLUMNS)
+
+    grouped: dict[str, list[dict[str, str]]] = {}
+    for row in waypoints:
+        grouped.setdefault(row["sample_id"], []).append(row)
+
+    problems: list[str] = []
+    if damaged_s or damaged_f or damaged_t:
+        problems.append("partially written rows found (run generate again to repair)")
+    worst = {name: 0.0 for name in METRIC_COLUMNS}
+    families: dict[str, int] = {}
+    for index, sample in enumerate(samples, start=1):
+        sid = sample["sample_id"]
+        families[sample["path_family"]] = families.get(sample["path_family"], 0) + 1
+        rows = sorted(grouped.pop(sid, []), key=lambda r: int(r["k"]))
+        if int(sid) != index:
+            problems.append(f"sample {sid}: sample_id out of sequence")
+        if len(rows) != int(sample["waypoints"]) or [int(r["k"]) for r in rows] != list(range(len(rows))):
+            problems.append(f"sample {sid}: expected {sample['waypoints']} waypoints, found {len(rows)}")
+            continue
+        q = np.array([[float(r["theta1"]), float(r["theta2"]), float(r["l2"])] for r in rows])
+        path_xy = np.array([[float(r["x_d"]), float(r["y_d"])] for r in rows])
+        q_start = np.array([float(sample[c]) for c in ("start_theta1", "start_theta2", "start_l2")])
+        final = np.array([float(sample[c]) for c in ("final_theta1", "final_theta2", "final_l2")])
+        goal_xy = np.array([float(sample["goal_x"]), float(sample["goal_y"])])
+        if not np.all(np.isfinite(q)) or not np.all(np.isfinite(path_xy)):
+            problems.append(f"sample {sid}: non-finite values")
+            continue
+        valid, metrics = validate_trajectory(q, path_xy, cfg, q_start)
+        if not valid:
+            problems.append(f"sample {sid}: fails validation {metrics}")
+        if np.max(np.abs(q[-1] - final)) > 1e-12 or np.max(np.abs(path_xy[-1] - goal_xy)) > 1e-12:
+            problems.append(f"sample {sid}: summary final state / goal disagrees with trajectory")
+        for name in METRIC_COLUMNS:
+            worst[name] = max(worst[name], metrics[name])
+    if grouped:
+        problems.append(f"{len(grouped)} trajectories have no summary row")
+
+    attempts = len(samples) + len(failures)
+    report = {
+        "location": str(output.resolve()),
+        "dataset_version": cfg.dataset_version,
+        "fix_goal": cfg.fix_goal,
+        "accepted_samples": len(samples),
+        "rejected_attempts": len(failures),
+        "acceptance_rate": round(len(samples) / attempts, 4) if attempts else None,
+        "path_families": families,
+        "failure_reasons": {r: sum(1 for f in failures if f["reason"] == r)
+                            for r in sorted({f["reason"] for f in failures})},
+        "worst_metrics": worst,
+        "problems": problems[:50],
+        "problem_count": len(problems),
+        "valid": not problems,
+    }
+    print(json.dumps(report, indent=2))
+    return not problems
 
 
 def main() -> None:
-    parser = argparse.ArgumentParser(description=__doc__)
+    parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     subparsers = parser.add_subparsers(dest="command", required=True)
     for name in ("generate", "inspect"):
         command = subparsers.add_parser(name)
@@ -333,15 +681,20 @@ def main() -> None:
     generate.add_argument("--waypoints", type=int, default=31)
     generate.add_argument("--max-attempts", type=int, default=2000)
     generate.add_argument("--seed", type=int, default=7)
+    generate.add_argument("--workers", type=int, default=1,
+                          help="Independent CPU solver processes (default: 1).")
+    generate.add_argument("--fix-goal", action="store_true",
+                          help="Fix the final configuration instead of letting the optimiser choose it.")
 
     args = parser.parse_args()
     if args.command == "inspect":
-        inspect_dataset(args.output)
-        return
+        sys.exit(0 if inspect_dataset(args.output) else 1)
     if args.waypoints < 3:
         parser.error("--waypoints must be at least 3")
     generate_dataset(args.output, GenerationConfig(samples=args.samples, waypoints=args.waypoints,
-                                                    max_attempts=args.max_attempts, seed=args.seed))
+                                                    max_attempts=args.max_attempts, seed=args.seed,
+                                                    fix_goal=args.fix_goal),
+                     workers=args.workers)
 
 
 if __name__ == "__main__":

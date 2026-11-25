@@ -1,0 +1,474 @@
+
+\documentclass[11pt,a4paper]{article}
+
+% Compile with: pdflatex project.tex (twice for references)
+\usepackage[margin=1in]{geometry}
+\usepackage[T1]{fontenc}
+\usepackage{lmodern}
+\usepackage{microtype}
+\usepackage{amsmath,amssymb,mathtools,bm}
+\usepackage{booktabs}
+\usepackage{enumitem}
+\usepackage{graphicx}
+\usepackage{xcolor}
+\usepackage{hyperref}
+\usepackage{algorithm}
+\usepackage{algpseudocode}
+\usepackage{siunitx}
+
+\hypersetup{
+  colorlinks=true,
+    linkcolor=blue!50!black,
+      citecolor=blue!50!black,
+        urlcolor=blue!50!black,
+          pdftitle={Learning-Assisted Constrained Configuration and Trajectory Optimisation for a Planar 2R--1P Manipulator},
+            pdfauthor={Project Proposal}
+            }
+
+            \title{\textbf{Learning-Assisted Constrained Configuration and Trajectory Optimisation for a Planar 2R--1P Manipulator}\\[0.4em]
+            \large Neural Configuration Proposals with Optimisation-Based Feasibility and Safety}
+            \author{Personal Robotics and Optimisation Project}
+            \date{\today}
+
+            \begin{document}
+            \maketitle
+
+            \begin{abstract}
+            This project investigates a hybrid learning-and-optimisation framework for configuration selection and point-to-point trajectory generation in a planar manipulator with two revolute joints and an adjustable prismatic second link (2R--1P). The end-effector is required to follow a path in the Cartesian \(XY\)-plane; no end-effector orientation is prescribed. The manipulator therefore has one degree of kinematic redundancy relative to the two-dimensional task.
+
+            A neural network (NN) will learn to propose useful joint configurations or complete configuration-space paths. It will not be treated as the authority that enforces joint limits, actuator limits, collision constraints, or task accuracy. Instead, a constrained optimisation layer will refine each proposal and verify feasibility. The optimisation objective will balance movement or actuator effort, trajectory smoothness, joint-limit avoidance, and Jacobian conditioning. If a direct path is poorly conditioned or infeasible, the planner will seek a feasible detour in configuration space while preserving the required Cartesian path or an explicitly permitted Cartesian deviation.
+
+            The central research question is whether learned proposals can make constrained trajectory optimisation faster or more reliable without sacrificing the guarantees provided by explicit kinematic and mechanical constraints.
+            \end{abstract}
+
+            \tableofcontents
+            \newpage
+
+            \section{Introduction and Motivation}
+
+            Inverse kinematics maps a desired end-effector position to one or more manipulator configurations. For a redundant manipulator, multiple configurations may realise the same Cartesian position. This redundancy can be used to improve secondary properties such as actuator effort, distance from joint limits, manipulability, and trajectory smoothness.
+
+            A conventional inverse-kinematics solver may return a valid configuration without considering how desirable that configuration is for the full motion. A configuration that is acceptable at one instant may also lead to a poor or infeasible continuation along the next part of a path. Consequently, configuration selection should be treated as a trajectory-level problem rather than as a sequence of unrelated inverse-kinematics calculations.
+
+            Neural networks can learn patterns in previously solved optimisation problems and provide rapid initial guesses. However, a network's prediction is not inherently guaranteed to satisfy the robot's kinematic equations, joint bounds, actuator limits, or collision constraints. This project therefore adopts a hybrid architecture:
+
+            \begin{center}
+            \fbox{\parbox{0.88\linewidth}{
+            \centering
+            Cartesian task and robot state
+            \(\longrightarrow\) NN proposal
+            \(\longrightarrow\) constrained optimisation and verification
+            \(\longrightarrow\) feasible configuration/trajectory
+            }}
+            \end{center}
+
+            The NN supplies a candidate; the optimiser is responsible for physical feasibility. This separation is the defining design principle of the project.
+
+            \section{Project Objectives}
+
+            The project will aim to:
+            \begin{enumerate}[label=\arabic*.]
+              \item Derive the forward kinematics and analytical Jacobian of the planar 2R--1P manipulator.
+                \item Characterise its redundancy and identify configurations with poor numerical conditioning or limited mechanical feasibility.
+                  \item Formulate a constrained optimisation problem for selecting configurations along a prescribed \(XY\)-plane path.
+                    \item Train a neural network to propose promising configurations or configuration-space trajectories from task-space and robot-state inputs.
+                      \item Use constrained optimisation to refine NN proposals and enforce task, joint, actuator, and (where modelled) collision constraints.
+                        \item Generate smooth point-to-point trajectories that balance movement effort, joint-limit margin, and Jacobian conditioning.
+                          \item Plan a feasible detour when a direct candidate trajectory violates constraints or enters an undesirable region.
+                            \item Compare the hybrid method against numerical optimisation and conventional inverse-kinematics baselines.
+                            \end{enumerate}
+
+                            \section{Manipulator Definition and Assumptions}
+
+                            The selected mechanism is a planar manipulator with:
+                            \begin{itemize}
+                              \item first revolute joint angle \(\theta_1\);
+                                \item second revolute joint angle \(\theta_2\);
+                                  \item fixed first-link length \(l_1\);
+                                    \item adjustable second-link length \(l_2\), implemented as a prismatic degree of freedom.
+                                    \end{itemize}
+
+                                    The generalised coordinate vector is
+                                    \[
+                                      \bm q =
+                                        \begin{bmatrix}
+                                          \theta_1 & \theta_2 & l_2
+                                            \end{bmatrix}^{T}.
+                                            \]
+                                            The task is to control the end-effector position
+                                            \[
+                                              \bm p =
+                                                \begin{bmatrix}x&y\end{bmatrix}^{T},
+                                                \]
+                                                with no prescribed end-effector orientation. Thus, there are three configuration variables and two task variables, giving one degree of kinematic redundancy wherever the task Jacobian has full row rank.
+
+                                                The project initially assumes rigid links, ideal joints, known link dimensions, and a known planar workspace. Joint and actuator bounds will be specified as parameters. Dynamics may be added after the kinematic and trajectory-optimisation framework is working.
+
+                                                \section{Mathematical Model}
+
+                                                \subsection{Forward kinematics}
+
+                                                Let
+                                                \[
+                                                  \phi = \theta_1+\theta_2.
+                                                  \]
+                                                  The end-effector position is
+                                                  \begin{align}
+                                                    x(\bm q) &= l_1\cos\theta_1+l_2\cos(\theta_1+\theta_2),\\
+                                                      y(\bm q) &= l_1\sin\theta_1+l_2\sin(\theta_1+\theta_2).
+                                                      \end{align}
+                                                      Equivalently,
+                                                      \[
+                                                        \bm p(\bm q)=
+                                                          \begin{bmatrix}
+                                                              l_1\cos\theta_1+l_2\cos\phi\\
+                                                                  l_1\sin\theta_1+l_2\sin\phi
+                                                                    \end{bmatrix}.
+                                                                    \]
+
+                                                                    For a desired point \(\bm p_d=[x_d,y_d]^T\), the inverse-kinematics equality constraint is
+                                                                    \[
+                                                                      \bm p(\bm q)-\bm p_d=\bm 0.
+                                                                      \]
+                                                                      Because the task has two equations and the manipulator has three coordinates, a continuum of configurations may exist for a reachable point, subject to joint and link-extension limits.
+
+                                                                      \subsection{Analytical Jacobian}
+
+                                                                      Differentiating the forward kinematics gives
+                                                                      \[
+                                                                        \dot{\bm p}=\bm J(\bm q)\dot{\bm q},
+                                                                        \]
+                                                                        where
+                                                                        \[
+                                                                        \bm J(\bm q)=
+                                                                        \begin{bmatrix}
+                                                                        -l_1\sin\theta_1-l_2\sin\phi &
+                                                                        -l_2\sin\phi &
+                                                                        \cos\phi\\
+                                                                         l_1\cos\theta_1+l_2\cos\phi &
+                                                                          l_2\cos\phi &
+                                                                          \sin\phi
+                                                                          \end{bmatrix}.
+                                                                          \]
+                                                                          The columns correspond, respectively, to \(\theta_1\), \(\theta_2\), and \(l_2\).
+
+                                                                          The Jacobian maps joint velocities to end-effector velocity. It will be used for conditioning analysis, velocity feasibility, and trajectory tracking.
+
+                                                                          \subsection{Redundancy and singularity structure}
+
+                                                                          The Jacobian is a \(2\times3\) matrix. Consider the submatrix formed by its second and third columns:
+                                                                          \[
+                                                                            \bm J_{(:,2:3)} =
+                                                                              \begin{bmatrix}
+                                                                                  -l_2\sin\phi & \cos\phi\\
+                                                                                       l_2\cos\phi & \sin\phi
+                                                                                         \end{bmatrix}.
+                                                                                         \]
+                                                                                         Its determinant is
+                                                                                         \[
+                                                                                           \det\left(\bm J_{(:,2:3)}\right)
+                                                                                             =-l_2(\sin^2\phi+\cos^2\phi)=-l_2.
+                                                                                             \]
+                                                                                             Therefore, if \(l_2>0\), this \(2\times2\) submatrix is nonsingular and the full task Jacobian has row rank two. In the ideal kinematic model, the adjustable radial link therefore removes the usual rank-loss singularity of a fixed-length planar 2R arm for an \(XY\)-position task, provided the extension remains strictly positive.
+
+                                                                                             This result is important: the project should not assume that every apparent difficult configuration is a true kinematic singularity. Practical difficulties can still arise from:
+                                                                                             \begin{itemize}
+                                                                                               \item a small permitted extension \(l_2\), which can worsen numerical conditioning;
+                                                                                                 \item joint or prismatic limits that remove otherwise valid solutions;
+                                                                                                   \item actuator velocity, acceleration, force, or torque limits;
+                                                                                                     \item collision or workspace restrictions;
+                                                                                                       \item poor scaling between angular and translational coordinates;
+                                                                                                         \item discontinuous or excessively rapid changes in the selected redundant configuration.
+                                                                                                         \end{itemize}
+
+                                                                                                         A numerical conditioning measure will be retained even when the ideal Jacobian has full row rank. Since the columns mix angular and translational coordinates, a scaled Jacobian should be used. Define a diagonal joint scaling matrix
+                                                                                                         \[
+                                                                                                           \bm S_q=\operatorname{diag}(s_{\theta_1},s_{\theta_2},s_l),
+                                                                                                           \]
+                                                                                                           where the scales represent meaningful allowable coordinate changes. Define
+                                                                                                           \[
+                                                                                                             \bm J_s=\bm J\bm S_q.
+                                                                                                             \]
+                                                                                                             The singular values of \(\bm J_s\) are denoted by
+                                                                                                             \(\sigma_{\max}\) and \(\sigma_{\min}\). A condition number is
+                                                                                                             \[
+                                                                                                               \kappa(\bm J_s)=
+                                                                                                                 \frac{\sigma_{\max}(\bm J_s)}
+                                                                                                                        {\sigma_{\min}(\bm J_s)}.
+                                                                                                                        \]
+                                                                                                                        A corresponding manipulability measure is
+                                                                                                                        \[
+                                                                                                                          w(\bm q)=
+                                                                                                                            \sqrt{\det(\bm J_s\bm J_s^T)}
+                                                                                                                              =\sigma_{\max}(\bm J_s)\sigma_{\min}(\bm J_s).
+                                                                                                                              \]
+                                                                                                                              Large \(\kappa\) or small \(w\) indicates undesirable conditioning under the chosen scaling. These measures are not interchangeable with physical feasibility; they are secondary performance criteria.
+
+                                                                                                                              \subsection{Joint and actuator limits}
+
+                                                                                                                              The configuration constraints are
+                                                                                                                              \begin{align}
+                                                                                                                                \theta_{1,\min}&\leq\theta_1\leq\theta_{1,\max},\\
+                                                                                                                                  \theta_{2,\min}&\leq\theta_2\leq\theta_{2,\max},\\
+                                                                                                                                    l_{2,\min}&\leq l_2\leq l_{2,\max},
+                                                                                                                                    \end{align}
+                                                                                                                                    with \(l_{2,\min}>0\) for the full-row-rank property established above.
+
+                                                                                                                                    For a time-parameterised trajectory, velocity and acceleration limits may be written
+                                                                                                                                    \begin{align}
+                                                                                                                                      \dot{\bm q}_{\min}&\leq\dot{\bm q}(t)\leq\dot{\bm q}_{\max},\\
+                                                                                                                                        \ddot{\bm q}_{\min}&\leq\ddot{\bm q}(t)\leq\ddot{\bm q}_{\max}.
+                                                                                                                                        \end{align}
+                                                                                                                                        If actuator effort is represented by generalised forces or torques \(\bm\tau\), then
+                                                                                                                                        \[
+                                                                                                                                          \bm\tau_{\min}\leq\bm\tau(t)\leq\bm\tau_{\max}.
+                                                                                                                                          \]
+                                                                                                                                          The appropriate actuator model depends on the actual drive system. For the initial kinematic version, velocity and acceleration bounds can be enforced; a dynamic effort model can be introduced later.
+
+                                                                                                                                          \section{Trajectory Representation}
+
+                                                                                                                                          Let the desired Cartesian path be sampled at \(N+1\) points:
+                                                                                                                                          \[
+                                                                                                                                            \bm p_{d,k}=
+                                                                                                                                              \begin{bmatrix}x_{d,k}&y_{d,k}\end{bmatrix}^{T},
+                                                                                                                                                \qquad k=0,\ldots,N.
+                                                                                                                                                \]
+                                                                                                                                                The configuration trajectory is
+                                                                                                                                                \[
+                                                                                                                                                  \mathcal Q=\{\bm q_0,\bm q_1,\ldots,\bm q_N\}.
+                                                                                                                                                  \]
+                                                                                                                                                  At each sample, the end-effector must satisfy
+                                                                                                                                                  \[
+                                                                                                                                                    \bm p(\bm q_k)=\bm p_{d,k},
+                                                                                                                                                    \]
+                                                                                                                                                    or a bounded tracking-error condition if approximate tracking is explicitly allowed:
+                                                                                                                                                    \[
+                                                                                                                                                      \|\bm p(\bm q_k)-\bm p_{d,k}\|_2\leq\epsilon_p.
+                                                                                                                                                      \]
+
+                                                                                                                                                      For uniform time step \(\Delta t\), finite-difference estimates are
+                                                                                                                                                      \begin{align}
+                                                                                                                                                        \dot{\bm q}_k &\approx
+                                                                                                                                                          \frac{\bm q_{k+1}-\bm q_k}{\Delta t},\\
+                                                                                                                                                            \ddot{\bm q}_k &\approx
+                                                                                                                                                              \frac{\bm q_{k+1}-2\bm q_k+\bm q_{k-1}}{\Delta t^2}.
+                                                                                                                                                              \end{align}
+                                                                                                                                                              For revolute coordinates, angle differences must be computed consistently with the permitted joint range; blindly wrapping angles by \(2\pi\) can create a physically invalid jump.
+
+                                                                                                                                                              \section{Constrained Optimisation Formulation}
+
+                                                                                                                                                              \subsection{Decision variables}
+
+                                                                                                                                                              The primary decision variables are the configurations along the path:
+                                                                                                                                                              \[
+                                                                                                                                                                \bm z=
+                                                                                                                                                                  \begin{bmatrix}
+                                                                                                                                                                      \bm q_0^T&\bm q_1^T&\cdots&\bm q_N^T
+                                                                                                                                                                        \end{bmatrix}^{T}.
+                                                                                                                                                                        \]
+                                                                                                                                                                        The initial and final configurations may be fixed or bounded, depending on the experiment.
+
+                                                                                                                                                                        \subsection{Objective function}
+
+                                                                                                                                                                        The optimisation will use a weighted objective:
+                                                                                                                                                                        \[
+                                                                                                                                                                          \min_{\mathcal Q}\quad
+                                                                                                                                                                            J_{\mathrm{total}}=
+                                                                                                                                                                              \lambda_eJ_{\mathrm{effort}}+
+                                                                                                                                                                                \lambda_sJ_{\mathrm{smooth}}+
+                                                                                                                                                                                  \lambda_cJ_{\mathrm{conditioning}}+
+                                                                                                                                                                                    \lambda_lJ_{\mathrm{limits}}.
+                                                                                                                                                                                    \]
+                                                                                                                                                                                    The weights \(\lambda_e,\lambda_s,\lambda_c,\lambda_l\geq0\) determine the trade-off and must be selected and reported transparently.
+
+                                                                                                                                                                                    \paragraph{Movement or actuator effort.}
+                                                                                                                                                                                    A kinematic movement-effort proxy is
+                                                                                                                                                                                    \[
+                                                                                                                                                                                      J_{\mathrm{effort}}=
+                                                                                                                                                                                        \sum_{k=0}^{N-1}
+                                                                                                                                                                                          \Delta\bm q_k^T\bm W_q\Delta\bm q_k,
+                                                                                                                                                                                            \qquad
+                                                                                                                                                                                              \Delta\bm q_k=\bm q_{k+1}-\bm q_k,
+                                                                                                                                                                                              \]
+                                                                                                                                                                                              where \(\bm W_q\) scales angular and prismatic motion. This penalises large joint displacement but is not, by itself, a physical energy or torque calculation.
+
+                                                                                                                                                                                              If a validated dynamic model is available, a more physical effort term can replace or supplement this proxy:
+                                                                                                                                                                                              \[
+                                                                                                                                                                                                J_{\mathrm{torque}}=
+                                                                                                                                                                                                  \sum_{k=0}^{N}
+                                                                                                                                                                                                    \bm\tau_k^T\bm W_\tau\bm\tau_k\,\Delta t.
+                                                                                                                                                                                                    \]
+                                                                                                                                                                                                    The generalised effort \(\bm\tau_k\) must then be obtained from a consistent manipulator dynamics and actuator model.
+
+                                                                                                                                                                                                    \paragraph{Trajectory smoothness.}
+                                                                                                                                                                                                    A discrete acceleration penalty is
+                                                                                                                                                                                                    \[
+                                                                                                                                                                                                      J_{\mathrm{smooth}}=
+                                                                                                                                                                                                        \sum_{k=1}^{N-1}
+                                                                                                                                                                                                          \left\|
+                                                                                                                                                                                                              \bm S_a
+                                                                                                                                                                                                                  (\bm q_{k+1}-2\bm q_k+\bm q_{k-1})
+                                                                                                                                                                                                                    \right\|_2^2.
+                                                                                                                                                                                                                    \]
+                                                                                                                                                                                                                    A jerk penalty may be added if smoother acceleration profiles are required.
+
+                                                                                                                                                                                                                    \paragraph{Jacobian conditioning.}
+                                                                                                                                                                                                                    One possible conditioning penalty is
+                                                                                                                                                                                                                    \[
+                                                                                                                                                                                                                      J_{\mathrm{conditioning}}=
+                                                                                                                                                                                                                        \sum_{k=0}^{N}
+                                                                                                                                                                                                                          \left[
+                                                                                                                                                                                                                              \max\left(0,\kappa(\bm J_s(\bm q_k))-\kappa_{\mathrm{target}}\right)
+                                                                                                                                                                                                                                \right]^2.
+                                                                                                                                                                                                                                \]
+                                                                                                                                                                                                                                Alternatively, a manipulability reward can be used:
+                                                                                                                                                                                                                                \[
+                                                                                                                                                                                                                                  J_{\mathrm{manip}}=
+                                                                                                                                                                                                                                    -\sum_{k=0}^{N}\log\left(w(\bm q_k)+\delta\right),
+                                                                                                                                                                                                                                    \]
+                                                                                                                                                                                                                                    where \(\delta>0\) avoids a logarithm at zero. The project should begin with one conditioning formulation rather than combining several correlated measures without justification.
+
+                                                                                                                                                                                                                                    \paragraph{Joint-limit margin.}
+                                                                                                                                                                                                                                    Hard joint bounds will be enforced as constraints. A soft barrier can additionally discourage operation close to the limits. For a scalar coordinate \(q_i\) with bounds \(q_{i,\min}\) and \(q_{i,\max}\), one possible penalty is
+                                                                                                                                                                                                                                    \[
+                                                                                                                                                                                                                                      b_i(q_i)=
+                                                                                                                                                                                                                                        \frac{1}{(q_i-q_{i,\min}+\eta)^2}
+                                                                                                                                                                                                                                          +\frac{1}{(q_{i,\max}-q_i+\eta)^2},
+                                                                                                                                                                                                                                          \]
+                                                                                                                                                                                                                                          where \(\eta>0\) is a numerical regularisation parameter. The barrier is evaluated only within the feasible interval. A logarithmic barrier is another option for an interior-point solver.
+
+                                                                                                                                                                                                                                          \subsection{Hard constraints}
+
+                                                                                                                                                                                                                                          The optimisation is subject to the following constraints.
+
+                                                                                                                                                                                                                                          \paragraph{Task-space tracking}
+                                                                                                                                                                                                                                          \[
+                                                                                                                                                                                                                                            \bm p(\bm q_k)-\bm p_{d,k}=\bm 0,
+                                                                                                                                                                                                                                              \qquad k=0,\ldots,N,
+                                                                                                                                                                                                                                              \]
+                                                                                                                                                                                                                                              for exact path tracking, or the bounded-error condition defined earlier.
+
+                                                                                                                                                                                                                                              \paragraph{Configuration limits}
+                                                                                                                                                                                                                                              \[
+                                                                                                                                                                                                                                                \bm q_{\min}\leq\bm q_k\leq\bm q_{\max}.
+                                                                                                                                                                                                                                                \]
+
+                                                                                                                                                                                                                                                \paragraph{Velocity and acceleration limits}
+                                                                                                                                                                                                                                                \[
+                                                                                                                                                                                                                                                  \dot{\bm q}_{\min}\leq
+                                                                                                                                                                                                                                                    \frac{\bm q_{k+1}-\bm q_k}{\Delta t}
+                                                                                                                                                                                                                                                      \leq\dot{\bm q}_{\max},
+                                                                                                                                                                                                                                                      \]
+                                                                                                                                                                                                                                                      and
+                                                                                                                                                                                                                                                      \[
+                                                                                                                                                                                                                                                        \ddot{\bm q}_{\min}\leq
+                                                                                                                                                                                                                                                          \frac{\bm q_{k+1}-2\bm q_k+\bm q_{k-1}}{\Delta t^2}
+                                                                                                                                                                                                                                                            \leq\ddot{\bm q}_{\max}.
+                                                                                                                                                                                                                                                            \]
+
+                                                                                                                                                                                                                                                            \paragraph{Collision avoidance}
+                                                                                                                                                                                                                                                            If obstacles are included, let \(d_j(\bm q_k)\) be a signed clearance function between the robot and obstacle \(j\). Then
+                                                                                                                                                                                                                                                            \[
+                                                                                                                                                                                                                                                              d_j(\bm q_k)\geq d_{\mathrm{safe}},
+                                                                                                                                                                                                                                                                \qquad \forall j,k.
+                                                                                                                                                                                                                                                                \]
+                                                                                                                                                                                                                                                                The distance function must account for the geometry of both links and the prismatic section, not only the end-effector point. Collision constraints are outside the minimum viable implementation if no obstacle geometry is supplied.
+
+                                                                                                                                                                                                                                                                \subsection{Complete discrete problem}
+
+                                                                                                                                                                                                                                                                The initial trajectory optimisation problem is therefore
+                                                                                                                                                                                                                                                                \begin{align}
+                                                                                                                                                                                                                                                                  \min_{\bm q_0,\ldots,\bm q_N}\quad&
+                                                                                                                                                                                                                                                                    \lambda_eJ_{\mathrm{effort}}+
+                                                                                                                                                                                                                                                                      \lambda_sJ_{\mathrm{smooth}}+
+                                                                                                                                                                                                                                                                        \lambda_cJ_{\mathrm{conditioning}}+
+                                                                                                                                                                                                                                                                          \lambda_lJ_{\mathrm{limits}}\\
+                                                                                                                                                                                                                                                                            \text{subject to}\quad&
+                                                                                                                                                                                                                                                                              \bm p(\bm q_k)=\bm p_{d,k},\quad k=0,\ldots,N,\\
+                                                                                                                                                                                                                                                                                &\bm q_{\min}\leq\bm q_k\leq\bm q_{\max},\\
+                                                                                                                                                                                                                                                                                  &\dot{\bm q}_{\min}\leq\dot{\bm q}_k\leq\dot{\bm q}_{\max},\\
+                                                                                                                                                                                                                                                                                    &\ddot{\bm q}_{\min}\leq\ddot{\bm q}_k\leq\ddot{\bm q}_{\max},\\
+                                                                                                                                                                                                                                                                                      &d_j(\bm q_k)\geq d_{\mathrm{safe}}\quad\text{if obstacles are modelled},\\
+                                                                                                                                                                                                                                                                                        &\bm q_0=\bm q_{\mathrm{start}},\quad
+                                                                                                                                                                                                                                                                                           \bm q_N=\bm q_{\mathrm{goal}},
+                                                                                                                                                                                                                                                                                           \end{align}
+                                                                                                                                                                                                                                                                                           where the endpoint equalities are included when endpoint configurations are specified. If only endpoint positions are specified, the endpoint configurations remain decision variables subject to their corresponding forward-kinematics constraints.
+
+                                                                                                                                                                                                                                                                                           This is a nonlinear constrained optimisation problem. Depending on the selected objective and collision model, it may be non-convex and may have multiple local minima. Feasibility and convergence must therefore be assessed rather than assumed.
+
+                                                                                                                                                                                                                                                                                           \section{Neural-Network Proposal Model}
+
+                                                                                                                                                                                                                                                                                           \subsection{Role of the network}
+
+                                                                                                                                                                                                                                                                                           The network is a proposal generator, not a safety controller. It may predict:
+                                                                                                                                                                                                                                                                                           \begin{enumerate}[label=(\alph*)]
+                                                                                                                                                                                                                                                                                             \item a redundant configuration \(\hat{\bm q}_k\) for a task point and current state; or
+                                                                                                                                                                                                                                                                                               \item an initial configuration-space trajectory
+                                                                                                                                                                                                                                                                                                 \(\hat{\mathcal Q}=\{\hat{\bm q}_0,\ldots,\hat{\bm q}_N\}\)
+                                                                                                                                                                                                                                                                                                   for a complete Cartesian path.
+                                                                                                                                                                                                                                                                                                   \end{enumerate}
+                                                                                                                                                                                                                                                                                                   The second option is the intended final model because trajectory-level decisions depend on neighbouring points and endpoint conditions. A pointwise network is a useful first milestone.
+
+                                                                                                                                                                                                                                                                                                   \subsection{Inputs and outputs}
+
+                                                                                                                                                                                                                                                                                                   A pointwise network can take
+                                                                                                                                                                                                                                                                                                   \[
+                                                                                                                                                                                                                                                                                                     \bm u_k=
+                                                                                                                                                                                                                                                                                                       \begin{bmatrix}
+                                                                                                                                                                                                                                                                                                         x_{d,k}&y_{d,k}&
+                                                                                                                                                                                                                                                                                                           \theta_{1,k-1}&\theta_{2,k-1}&l_{2,k-1}
+                                                                                                                                                                                                                                                                                                             \end{bmatrix}^{T}
+                                                                                                                                                                                                                                                                                                             \]
+                                                                                                                                                                                                                                                                                                             and output
+                                                                                                                                                                                                                                                                                                             \[
+                                                                                                                                                                                                                                                                                                               \hat{\bm q}_k=
+                                                                                                                                                                                                                                                                                                                 \begin{bmatrix}
+                                                                                                                                                                                                                                                                                                                   \hat\theta_{1,k}&\hat\theta_{2,k}&\hat l_{2,k}
+                                                                                                                                                                                                                                                                                                                     \end{bmatrix}^{T}.
+                                                                                                                                                                                                                                                                                                                     \]
+                                                                                                                                                                                                                                                                                                                     Including the previous configuration helps the network favour a continuous solution branch. For trajectory-level prediction, the input can encode the sampled Cartesian path, endpoint states, and relevant robot parameters; the output is the full initial configuration sequence.
+
+                                                                                                                                                                                                                                                                                                                     All inputs and outputs should be normalised using fixed training-set statistics. Angular variables require care near wrap boundaries; for unrestricted periodic angles, sine/cosine encodings can be used. In this project, bounded mechanical joint ranges may make direct scaled angles appropriate.
+
+                                                                                                                                                                                                                                                                                                                     \subsection{Training data generation}
+
+                                                                                                                                                                                                                                                                                                                     Training examples will be generated by solving the constrained optimisation problem offline for many reachable paths and initial conditions. Each example contains:
+                                                                                                                                                                                                                                                                                                                     \[
+                                                                                                                                                                                                                                                                                                                       (\text{task path},\text{initial state},\text{robot parameters})
+                                                                                                                                                                                                                                                                                                                         \longmapsto
+                                                                                                                                                                                                                                                                                                                           \mathcal Q^{*},
+                                                                                                                                                                                                                                                                                                                           \]
+                                                                                                                                                                                                                                                                                                                           where \(\mathcal Q^{*}\) is a feasible, low-cost solution returned by the optimiser.
+
+                                                                                                                                                                                                                                                                                                                           A supervised loss can be defined as
+                                                                                                                                                                                                                                                                                                                           \[
+                                                                                                                                                                                                                                                                                                                             \mathcal L_{\mathrm{NN}}=
+                                                                                                                                                                                                                                                                                                                               \frac{1}{M}\sum_{m=1}^{M}
+                                                                                                                                                                                                                                                                                                                                 \left\|
+                                                                                                                                                                                                                                                                                                                                     \bm S_q\left(
+                                                                                                                                                                                                                                                                                                                                           \hat{\bm q}^{(m)}-\bm q^{*(m)}
+                                                                                                                                                                                                                                                                                                                                               \right)
+                                                                                                                                                                                                                                                                                                                                                 \right\|_2^2.
+                                                                                                                                                                                                                                                                                                                                                 \]
+                                                                                                                                                                                                                                                                                                                                                 For trajectory output, the loss is summed over time samples and may include a smoothness term. Because redundant inverse kinematics can have multiple equally valid solutions, training labels should be generated consistently, for example by including the previous configuration in the optimisation and using continuity-aware solution selection. Otherwise, the network may average distinct valid branches and produce an undesirable prediction.
+
+                                                                                                                                                                                                                                                                                                                                                 The optimiser must be used to label training data; the NN should not be trained on arbitrary inverse-kinematics solutions that ignore the project's objective and constraints.
+
+                                                                                                                                                                                                                                                                                                                                                 \subsection{Proposal refinement}
+
+                                                                                                                                                                                                                                                                                                                                                 Given an NN proposal \(\hat{\mathcal Q}\), solve
+                                                                                                                                                                                                                                                                                                                                                 \[
+                                                                                                                                                                                                                                                                                                                                                   \mathcal Q^{\mathrm{ref}}=
+                                                                                                                                                                                                                                                                                                                                                     \arg\min_{\mathcal Q}
+                                                                                                                                                                                                                                                                                                                                                       \left[
+                                                                                                                                                                                                                                                                                                                                                           J_{\mathrm{total}}(\mathcal Q)
+                                                                                                                                                                                                                                                                                                                                                               +\lambda_p
+                                                                                                                                                                                                                                                                                                                                                                   \sum_{k=0}^{N}
+                                                                                                                                                                                                                                                                                                                                                                       \|\bm S_q(\bm q_k-\hat{\bm q}_k)\|_2^2
+                                                                                                                                                                                                                                                                                                                                                                         \right]
+                                                                                                                                                                                                                                                                                                                                                                         \]
+                                                                                                                                                                                                                                                                                                                                                                         subject to all hard constraints from the preceding section. The proposal term encourages the optimiser to remain near the NN prediction while allowing it to correct infeasibility. The weight \(\lambda_p\) should not be so large that it prevents the optimiser from finding a feasible solution.
+
+                                                                                                                                                                                                                                                                                                                                                                         If the NN proposal is already feasible, the refinement can still improve its objective. If it is infeasible, the optimiser attempts to repair it. If no feasible solution exists for the specified task and constraints, the planner should report infeasibility rather than present the NN proposal as valid.
+
+\end{document}
