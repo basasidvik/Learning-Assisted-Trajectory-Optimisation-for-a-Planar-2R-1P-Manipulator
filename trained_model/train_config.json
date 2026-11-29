@@ -1,0 +1,21 @@
+{
+  "output_mode": "theta1",
+  "hidden": 512,
+  "layers": 3,
+  "epochs": 600,
+  "batch_size": 256,
+  "learning_rate": 0.001,
+  "weight_decay": 1e-05,
+  "eval_every": 10,
+  "patience": 200,
+  "grad_clip": 1.0,
+  "fk_weight": 50.0,
+  "jerk_weight": 10.0,
+  "limit_weight": 1.0,
+  "pair_weight": 1.0,
+  "pair_margin_fraction": 0.5,
+  "jerk_threshold": 0.99,
+  "split_seed": 0,
+  "train_fraction": 0.7,
+  "val_fraction": 0.15
+}

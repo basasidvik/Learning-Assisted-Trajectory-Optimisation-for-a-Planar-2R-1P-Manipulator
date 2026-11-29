@@ -1,0 +1,48 @@
+{
+  "samples": 20000,
+  "waypoints": 31,
+  "max_attempts": null,
+  "seed": 7,
+  "solver_maxiter": 500,
+  "tracking_tolerance": 1e-05,
+  "constraint_tolerance": 2e-05,
+  "fix_goal": false,
+  "dataset_version": 3,
+  "robot": {
+    "l1": 0.55,
+    "q_min": [
+      -2.5,
+      -2.5,
+      0.08
+    ],
+    "q_max": [
+      2.5,
+      2.5,
+      0.7
+    ],
+    "v_max": [
+      2.5,
+      2.5,
+      0.65
+    ],
+    "a_max": [
+      14.0,
+      14.0,
+      4.0
+    ],
+    "dt": 0.1,
+    "q_scale": [
+      0.55,
+      0.55,
+      1.0
+    ]
+  },
+  "weights": {
+    "effort": 1.0,
+    "smoothness": 0.12,
+    "jerk": 100.0,
+    "conditioning": 0.004,
+    "limits": 0.01,
+    "condition_target": 3.0
+  }
+}

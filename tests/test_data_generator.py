@@ -148,6 +148,45 @@ def test_precheck_rejects_unreachable_path_before_solving():
     assert not bad["possibly_feasible"] and bad["unreachable_waypoints"] == [10]
 
 
+def _path_just_outside_reach(overshoot: float, n: int = 21):
+    """Arc near full extension whose middle bulges `overshoot` metres beyond the outer reach."""
+    robot = RobotConfig()
+    q_start = np.array([0.3, 0.0, 0.66])
+    radius0 = float(np.linalg.norm(forward_kinematics(q_start, robot.l1)))
+    s = time_scaling(n)
+    reach = robot.l1 + robot.q_max[2]
+    radius = radius0 + (reach + overshoot - radius0) * np.sin(np.pi * s)
+    angle = 0.3 + 0.3 * s
+    return robot, q_start, np.column_stack((radius * np.cos(angle), radius * np.sin(angle)))
+
+
+def test_permitted_deviation_solves_slightly_unreachable_path():
+    from data_generator import workspace_distance
+    from planner import solve_with_tolerance
+    robot, q_start, path = _path_just_outside_reach(0.003)
+    cfg = GenerationConfig(waypoints=len(path))
+    assert 0.0025 < workspace_distance(path, robot).max() < 0.0035
+    q, info = solve_with_tolerance(path, q_start, cfg, 0.005)
+    assert q is not None and info["approximate"] and info["max_deviation_mm"] <= 5.0 + 1e-6
+    deviation = np.linalg.norm(forward_kinematics(q, robot.l1) - path, axis=1).max()
+    assert deviation <= 0.005 + 1e-9
+    # A tolerance smaller than the distance to the workspace is infeasible for certain.
+    q, info = solve_with_tolerance(path, q_start, cfg, 0.001)
+    assert q is None and info["source"] == "precheck"
+
+
+def test_workspace_study_point_analysis():
+    from workspace_study import analyse_points
+    robot = RobotConfig()
+    points = np.array([[0.0, 0.0],      # dead zone at the base (theta2 cannot fold back)
+                       [2.0, 0.0],      # beyond full extension
+                       [0.9, 0.3]])     # ordinary reachable point
+    result = analyse_points((points, robot, 801))
+    assert list(result["reachable"]) == [False, False, True]
+    assert result["redundancy_width"][2] > 0.1 and result["branches"][2] >= 1
+    assert 1.0 <= result["best_kappa"][2] <= result["worst_kappa"][2]
+
+
 def test_rest_jerks_are_zero_for_a_stationary_robot():
     q = np.repeat(np.array([[0.2, -0.4, 0.35]]), 6, axis=0)
     assert rest_jerks(q, 0.1).shape == (7, 3)

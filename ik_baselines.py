@@ -255,7 +255,7 @@ def compare(args: argparse.Namespace) -> bool:
                               chunksize=8):
             rows += chunk
     default_name = "ik_baseline_comparison" if args.tasks == args.data else f"comparison_{args.tasks.name}"
-    out = args.output or args.model / default_name
+    out = args.output or Path("results") / f"{args.model.name}_{default_name}"  # never inside the model folder
     out.mkdir(parents=True, exist_ok=True)
     tm._write_csv(out / "comparison_per_task.csv", rows)
     summary = summarise(rows, subsets)

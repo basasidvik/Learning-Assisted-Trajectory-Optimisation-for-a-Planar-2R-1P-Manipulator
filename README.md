@@ -1,5 +1,8 @@
 # Actuator Optimization
 
+Results and conclusions: [docs/REPORT.md](docs/REPORT.md). The trained planner
+model is packaged in [trained_model/](trained_model/MODEL.md).
+
 ## Automated trajectory data generation
 
 `data_generator.py` creates solver-labelled training data for the planar 2R--1P
@@ -107,10 +110,14 @@ after optimiser refinement (with IK fallback). Results are CSV files plus
 graphs (`plot_convergence.py`).
 
 ```bash
+# The current model: v3 + hard tasks, with the v2-recipe jerk pairs
 .venv/bin/python train_models.py --data data/generated_v3 \
     --jerk-data data/generated_v2 data/generated_v2_recipe_extra \
-    --output results/jerk20k_theta1 --seeds 5 --jobs 4 --workers 14
-.venv/bin/python plot_convergence.py --results results/jerk20k_theta1
+    --extra-data data/generated_hard \
+    --output results/hard_theta1 --seeds 5 --jobs 4 --workers 14
+.venv/bin/python plot_convergence.py --results results/hard_theta1
+# Package the best checkpoints (5.5 MB) into the versioned trained_model/ folder
+.venv/bin/python planner.py export --model results/hard_theta1 --to trained_model
 ```
 
 `--output-mode theta1` (default) predicts only θ₁ per waypoint and completes θ₂
@@ -124,15 +131,16 @@ The main pipeline from `document.txt`: NN proposal → constrained optimisation 
 independent verification. If refinement from the NN proposal fails, it retries
 from the IK warm start; if that fails too, the task is reported infeasible and
 the NN proposal is never returned as valid. By default it uses the `with`
-model's best-validation seed.
+model's best-validation seed. The packaged model in `trained_model/` is in the
+repository, so planning works without the datasets or `results/`.
 
 ```bash
 # One task: start configuration + CSV with columns x_d, y_d (31 rows, first = start position)
-.venv/bin/python planner.py plan --model results/jerk20k_theta1 --start 0.3 -0.8 0.35 --path my_path.csv --output my_trajectory.csv
+.venv/bin/python planner.py plan --model trained_model --start 0.3 -0.8 0.35 --path my_path.csv --output my_trajectory.csv
 # Whole test split: validity, fallback use, infeasible tasks, timing vs. IK-only
-.venv/bin/python planner.py evaluate --model results/jerk20k_theta1 --data data/generated_v3 --workers 14
+.venv/bin/python planner.py evaluate --model trained_model --data data/generated_v3 --workers 14
 # Compare proposal weights (lambda_p) for both models on the test split
-.venv/bin/python planner.py sweep --model results/jerk20k_theta1 --data data/generated_v3 --workers 14
+.venv/bin/python planner.py sweep --model trained_model --data data/generated_v3 --workers 14
 ```
 
 ### Feasibility pre-check
@@ -149,6 +157,45 @@ optimiser decides. `--no-precheck` disables it.
 ```bash
 .venv/bin/python planner.py precheck-eval --data data/generated_v3 data/generated_hard
 ```
+
+### Permitted Cartesian deviation (`--path-tolerance`, ε_p in mm)
+
+`planner.py plan --path-tolerance 5` lets every waypoint deviate up to 5 mm
+from the path (document.txt: "an explicitly permitted Cartesian deviation").
+The planner (1) rejects the task at once if a waypoint is farther than ε_p from
+the reachable workspace (exact distance, ~2 ms), (2) plans a fully reachable
+path exactly first, and (3) otherwise solves with ‖p(q_k) − p_d,k‖ ≤ ε_p,
+starting from the projection of each waypoint onto the workspace. The result
+says whether it is exact or approximate and its largest deviation.
+
+```bash
+.venv/bin/python planner.py tolerance-eval --data data/generated_hard --workers 14
+```
+
+On the 697 failed hard attempts the unreachable paths leave the workspace by a
+median 72 mm (90%: 220 mm), so small tolerances recover few of them: at
+5 / 20 / 50 mm, 9 / 30 / 75 of 674 get an approximate trajectory, 647 / 579 /
+438 are proven infeasible, and the rest are not found. No returned trajectory
+exceeded its tolerance.
+
+### Redundancy and conditioning study (`workspace_study.py`)
+
+```bash
+.venv/bin/python workspace_study.py --hard data/generated_hard --output results/workspace_study --workers 14
+```
+
+Sweeps the redundant degree of freedom exactly at 68,000 workspace points
+(`workspace_maps.png`, `failure_context.png`, `workspace_study.json`):
+no point within ~0.33 m of the base is reachable (θ₂ cannot fold back), and the
+angle limits remove 9% of the reachable area, mostly that dead zone and the
+region behind the base; 24% of the reachable area has two or more separate
+solution branches; poor conditioning (κ > 6) is never unavoidable (the best
+achievable κ stays below ~3) but a ring at |p| ≈ l₁ forces it on configurations
+with a short l₂. Conventional IK fails on detour tasks mostly in that ring and
+the two-branch region (68% of failure points, against 24% of the area), with
+l₂ at its limit in 74% of cases: the failures come from IK drifting into the
+prismatic limit on the wrong branch, not from a lack of redundancy (median
+valid θ₁ range at failure points 1.97 rad, against 1.33 rad overall).
 
 `--proposal-weight` (λ_p, default 0) adds λ_p·Σ‖S_q(q_k − q̂_k)‖² to the refinement
 objective, so the result stays near the NN proposal q̂; hard constraints are
@@ -167,7 +214,8 @@ and conditioning), the constrained optimiser from the IK warm start, and the
 hybrid planner (document objective 8).
 
 ```bash
-.venv/bin/python ik_baselines.py compare --model results/jerk20k_theta1 --data data/generated_v3 --workers 14
+.venv/bin/python ik_baselines.py compare --model trained_model --data data/generated_v3 --workers 14
+.venv/bin/python ik_baselines.py compare --model trained_model --data data/generated_v3 --tasks data/generated_hard --infeasible --workers 14
 ```
 
 On the 3,000 test tasks: conventional IK is ~20–30× faster (~10 ms) but only

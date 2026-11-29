@@ -1,0 +1,11 @@
+# Generated datasets and experiment outputs (large, reproducible from the scripts).
+# The packaged planner model in trained_model/ is versioned.
+data/
+results/
+*.log
+
+# Python and tool caches
+__pycache__/
+.pytest_cache/
+.venv/
+*.tmp

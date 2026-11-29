@@ -48,6 +48,7 @@ import data_generator as dg
 import train_models as tm
 
 Array = np.ndarray
+STAT_KEYS = ("x_mean", "x_std", "y_mean", "y_std", "scale")
 
 
 @dataclass
@@ -77,15 +78,63 @@ def feasibility_precheck(path: Array, robot: dg.RobotConfig) -> dict[str, Any]:
             "seconds": time.perf_counter() - started}
 
 
+def solve_with_tolerance(path: Array, q_start: Array, gen_cfg: dg.GenerationConfig, tolerance: float,
+                         proposal: Array | None = None, proposal_weight: float = 0.0) -> tuple[Array | None, dict]:
+    """Plan with a permitted Cartesian deviation epsilon_p = ``tolerance`` (metres).
+
+    1. Exact geometry: if some waypoint is farther than epsilon_p from the
+       reachable workspace, no trajectory can be within the tolerance:
+       infeasible for certain (milliseconds, no solving).
+    2. If the path is fully reachable, plan it exactly first (NN proposal ->
+       refinement -> IK fallback); exact tracking is preferred.
+    3. Otherwise (or if exact planning fails) solve with ||p(q_k) - p_d,k|| <= epsilon_p,
+       starting from the projection of every waypoint onto the workspace.
+    The result is validated with tracking tolerance epsilon_p; info reports
+    whether it is exact or approximate and the largest deviation.
+    """
+    from dataclasses import replace
+    started = time.perf_counter()
+    distance = dg.workspace_distance(path, gen_cfg.robot)
+    info: dict[str, Any] = {"workspace_distance_max_mm": 1000 * float(distance.max()),
+                            "path_tolerance_mm": 1000 * tolerance, "fallback_used": False, "iterations": 0}
+    if distance.max() > tolerance:
+        info.update(source="precheck", seconds=time.perf_counter() - started,
+                    infeasible_reason=f"path is {1000 * distance.max():.1f} mm outside the reachable workspace, "
+                                      f"more than the permitted {1000 * tolerance:.1f} mm",
+                    unreachable_waypoints=[int(k) for k in np.where(distance > tolerance)[0]])
+        return None, info
+    if distance.max() <= 1e-12:
+        q, exact = tm.refine_with_fallback(path, q_start, proposal, gen_cfg, proposal_weight)
+        info.update(fallback_used=exact["fallback_used"], iterations=exact["iterations"])
+        if q is not None:
+            info.update(source=exact["source"], approximate=False, max_deviation_mm=0.0,
+                        seconds=time.perf_counter() - started)
+            return q, info
+    initial, _ = dg.workspace_projection(path, q_start, gen_cfg.robot)
+    q, diagnostics = dg.solve_trajectory(path, q_start, q_start, gen_cfg, initial=initial,
+                                         path_tolerance=tolerance)
+    info["iterations"] += int(diagnostics.get("iterations", 0) or 0)
+    tolerant_cfg = replace(gen_cfg, tracking_tolerance=tolerance + 1e-9)
+    if q is not None and dg.validate_trajectory(q, path, tolerant_cfg, q_start)[0]:
+        deviation = np.linalg.norm(dg.forward_kinematics(q, gen_cfg.robot.l1) - path, axis=1)
+        info.update(source="tolerance", approximate=True, max_deviation_mm=1000 * float(deviation.max()),
+                    seconds=time.perf_counter() - started)
+        return q, info
+    info.update(source="none", seconds=time.perf_counter() - started,
+                infeasible_reason=f"no valid trajectory within the permitted {1000 * tolerance:.1f} mm found")
+    return None, info
+
+
 class Planner:
     """Loads one trained model and plans trajectories with it."""
 
     def __init__(self, model_dir: Path, model: str = "with", seed: int | None = None,
                  generator_config: Path | None = None, device: str | None = None,
-                 proposal_weight: float = 0.0, precheck: bool = True) -> None:
+                 proposal_weight: float = 0.0, precheck: bool = True, path_tolerance: float = 0.0) -> None:
         import torch
         self.proposal_weight = proposal_weight  # lambda_p: pull of the refinement towards the proposal
         self.precheck = precheck                # exact reachability check before solving
+        self.path_tolerance = path_tolerance    # epsilon_p (m): permitted Cartesian deviation, 0 = exact
         self.model_dir = Path(model_dir)
         self.cfg = tm.TrainConfig(**json.loads((self.model_dir / "train_config.json").read_text(encoding="utf-8")))
         config_path = generator_config or self.model_dir / "generator_config.json"
@@ -96,8 +145,10 @@ class Planner:
         if seed is None:
             seed = self._best_seed(model)
         self.model_name, self.seed = model, seed
-        with np.load(self.model_dir / "arrays.npz") as arrays:
-            self.stats = {k: arrays[k] for k in ("x_mean", "x_std", "y_mean", "y_std", "scale")}
+        # A packaged model (planner.py export) carries only the normalisation statistics.
+        stats_file = self.model_dir / "model_stats.npz"
+        with np.load(stats_file if stats_file.exists() else self.model_dir / "arrays.npz") as arrays:
+            self.stats = {k: arrays[k] for k in STAT_KEYS}
         self.n_waypoints = len(self.stats["y_mean"]) // (1 if self.cfg.output_mode == "theta1" else 3) + 1
         self.device = device or ("cuda" if torch.cuda.is_available() else "cpu")
         self.net = tm._build_model(len(self.stats["x_mean"]), tm.n_outputs(self.cfg, self.n_waypoints),
@@ -148,6 +199,16 @@ class Planner:
         q_start, path = np.asarray(q_start, dtype=float), np.asarray(path, dtype=float)
         self.check_task(q_start, path)
         started = time.perf_counter()
+        if self.path_tolerance > 0:
+            reachable = dg.reachable_waypoints(path, self.gen_cfg.robot).all()
+            proposal = self.propose(q_start, path)[0] if reachable else None
+            q, info = solve_with_tolerance(path, q_start, self.gen_cfg, self.path_tolerance, proposal,
+                                           self.proposal_weight)
+            info.update(total_seconds=time.perf_counter() - started, model=f"{self.model_name}_seed{self.seed}")
+            if q is not None:
+                info["metrics"] = dg.validate_trajectory(q, path, self.gen_cfg, q_start)[1]
+                info["cost"] = dg.trajectory_cost(q, self.gen_cfg.robot, self.gen_cfg.weights)
+            return PlanResult(q, proposal, info)
         if self.precheck:
             check = feasibility_precheck(path, self.gen_cfg.robot)
             if not check["possibly_feasible"]:
@@ -236,7 +297,7 @@ def sweep(args: argparse.Namespace) -> bool:
                         "iterations_median": float(np.median([r["iterations"] for r in sel])),
                         "seconds_median": float(np.median([r["refine_seconds"] for r in sel])),
                     })
-    out = args.output or args.model / "proposal_weight_sweep"
+    out = args.output or Path("results") / f"{args.model.name}_proposal_weight_sweep"
     out.mkdir(parents=True, exist_ok=True)
     tm._write_csv(out / "sweep_per_task.csv", all_rows)
     tm._write_csv(out / "sweep_summary.csv", summary)
@@ -288,7 +349,7 @@ def evaluate(args: argparse.Namespace) -> bool:
         "median_planner_seconds": float(np.median([r["refine_seconds"] for r in rows]) + proposal_seconds),
         "median_ik_only_seconds": float(np.median(ik_seconds)),
     }
-    args.output = args.output or args.model / "planner_eval"
+    args.output = args.output or Path("results") / f"{args.model.name}_planner_eval"
     args.output.mkdir(parents=True, exist_ok=True)
     tm._write_csv(args.output / "planner_eval.csv", rows)
     (args.output / "planner_eval.json").write_text(json.dumps(report, indent=2), encoding="utf-8")
@@ -339,9 +400,102 @@ def precheck_eval(args: argparse.Namespace) -> bool:
     return false_rejects == 0 and missed_unreachable == 0
 
 
+def _tolerance_job(job: tuple) -> dict[str, Any]:
+    attempt, category, path, q_start, cfg, tolerance = job
+    q, info = solve_with_tolerance(path, q_start, cfg, tolerance)
+    return {"attempt": attempt, "category": category, "tolerance_mm": 1000 * tolerance,
+            "workspace_distance_max_mm": info["workspace_distance_max_mm"],
+            "outcome": ("proven_infeasible" if info.get("source") == "precheck"
+                        else "approximate" if q is not None and info.get("approximate")
+                        else "exact" if q is not None else "not_found"),
+            "max_deviation_mm": info.get("max_deviation_mm", ""), "seconds": info["seconds"]}
+
+
+def tolerance_eval(args: argparse.Namespace) -> bool:
+    """Plan every failed hard attempt with each permitted deviation; nothing may exceed it."""
+    cfg = dg._load_config(args.data / "config.json")
+    with (args.data / "detour_labels.csv").open(newline="", encoding="utf-8") as handle:
+        labels = {r["attempt"]: r["category"] for r in csv.DictReader(handle) if not r["sample_id"]}
+    with (args.data / "failures.csv").open(newline="", encoding="utf-8") as handle:
+        starts = {r["attempt"]: np.array([float(r[c]) for c in ("start_theta1", "start_theta2", "start_l2")])
+                  for r in csv.DictReader(handle)}
+    paths: dict[str, list[list[float]]] = {}
+    with (args.data / "failure_paths.csv").open(newline="", encoding="utf-8") as handle:
+        for r in csv.DictReader(handle):
+            paths.setdefault(r["attempt"], []).append([float(r["x_d"]), float(r["y_d"])])
+    jobs = [(int(a), labels[a], np.array(paths[a]), starts[a], cfg, mm / 1000.0)
+            for mm in args.tolerances for a in sorted(labels, key=int)]
+    with ProcessPoolExecutor(max_workers=args.workers) as pool:
+        rows = list(pool.map(_tolerance_job, jobs, chunksize=4))
+    args.output.mkdir(parents=True, exist_ok=True)
+    tm._write_csv(args.output / "tolerance_per_task.csv", rows)
+    distances = np.array([r["workspace_distance_max_mm"] for r in rows if r["tolerance_mm"] == args.tolerances[0]])
+    print("how far the failed paths leave the workspace (mm): median %.1f, 75%% %.1f, 90%% %.1f, max %.1f"
+          % tuple(np.percentile(distances, [50, 75, 90, 100])))
+    summary, violations = [], 0
+    print(f"\n{'tolerance':>9s} {'category':18s} {'tasks':>5s} {'proven inf.':>11s} {'approx.':>7s} "
+          f"{'exact':>5s} {'not found':>9s} {'max dev mm':>10s} {'sec (med)':>9s}")
+    for mm in args.tolerances:
+        for category in ("unreachable_path", "no_solution_found"):
+            sel = [r for r in rows if r["tolerance_mm"] == mm and r["category"] == category]
+            count = lambda o: sum(r["outcome"] == o for r in sel)
+            devs = [r["max_deviation_mm"] for r in sel if r["max_deviation_mm"] != ""]
+            violations += sum(d > mm + 1e-6 for d in devs)
+            row = {"tolerance_mm": mm, "category": category, "tasks": len(sel),
+                   "proven_infeasible": count("proven_infeasible"), "approximate": count("approximate"),
+                   "exact": count("exact"), "not_found": count("not_found"),
+                   "largest_deviation_mm": max(devs) if devs else "",
+                   "median_seconds": float(np.median([r["seconds"] for r in sel])) if sel else ""}
+            summary.append(row)
+            print(f"{mm:9g} {category:18s} {row['tasks']:5d} {row['proven_infeasible']:11d} {row['approximate']:7d} "
+                  f"{row['exact']:5d} {row['not_found']:9d} "
+                  f"{(f'{max(devs):.2f}' if devs else '-'):>10s} {row['median_seconds']:9.3f}")
+    tm._write_csv(args.output / "tolerance_summary.csv", summary)
+    print(f"\ntrajectories exceeding their permitted deviation: {violations}")
+    return violations == 0
+
+
+def export_model(args: argparse.Namespace) -> bool:
+    """Copy the files the planner needs into a small folder that can be versioned.
+
+    Keeps the best-validation seed of each variant, the normalisation
+    statistics (instead of the full arrays.npz with every dataset), the
+    configs, and split.csv (so evaluate/sweep/compare still find the test
+    tasks).  The planner loads the result like any results folder.
+    """
+    import shutil
+    source, target = args.model, args.to
+    target.mkdir(parents=True, exist_ok=True)
+    (target / "models").mkdir(exist_ok=True)
+    with (source / "runs.csv").open(newline="", encoding="utf-8") as handle:
+        runs = list(csv.DictReader(handle))
+    kept = []
+    for variant in sorted({r["model"] for r in runs}):
+        best = min((r for r in runs if r["model"] == variant), key=lambda r: float(r["val_score"]))
+        shutil.copy2(source / "models" / f"{variant}_seed{best['seed']}.pt", target / "models")
+        kept.append(best)
+    tm._write_csv(target / "runs.csv", kept)
+    with np.load(source / "arrays.npz") as arrays:
+        np.savez(target / "model_stats.npz", **{k: arrays[k] for k in STAT_KEYS})
+    for name in ("train_config.json", "generator_config.json", "split.csv", "summary.csv"):
+        if (source / name).exists():
+            shutil.copy2(source / name, target / name)
+    (target / "MODEL.md").write_text(
+        f"# Packaged planner model\n\nExported from `{source.as_posix()}` by `planner.py export`.\n\n"
+        "| variant | seed | best epoch | validation score |\n|---|---|---|---|\n"
+        + "".join(f"| {r['model']} | {r['seed']} | {r['best_epoch']} | {float(r['val_score']):.4g} |\n" for r in kept)
+        + "\nUse with `planner.py plan --model " + target.as_posix() + " ...`. `summary.csv` holds the test\n"
+        "results of all seeds from training; `split.csv` the fixed train/validation/test split.\n",
+        encoding="utf-8")
+    size = sum(p.stat().st_size for p in target.rglob("*") if p.is_file())
+    print(f"exported {len(kept)} checkpoints to {target} ({size / 1e6:.1f} MB)")
+    return True
+
+
 def plan_command(args: argparse.Namespace) -> bool:
     planner = Planner(args.model, args.which, args.seed, args.data / "config.json" if args.data else None,
-                      proposal_weight=args.proposal_weight, precheck=not args.no_precheck)
+                      proposal_weight=args.proposal_weight, precheck=not args.no_precheck,
+                      path_tolerance=args.path_tolerance / 1000.0)
     with args.path.open(newline="", encoding="utf-8") as handle:
         path = np.array([[float(r["x_d"]), float(r["y_d"])] for r in csv.DictReader(handle)])
     result = planner.plan(np.array(args.start), path)
@@ -374,6 +528,16 @@ def main() -> None:
                        help="lambda_p: how strongly refinement stays near the NN proposal (0 = starting guess only)")
         p.add_argument("--no-precheck", action="store_true",
                        help="skip the exact reachability check before solving")
+        p.add_argument("--path-tolerance", type=float, default=0.0, metavar="MM",
+                       help="permitted Cartesian deviation epsilon_p in millimetres (0 = exact tracking)")
+    ex = sub.add_parser("export", help="package the best checkpoints and statistics into a small folder")
+    ex.add_argument("--model", type=Path, required=True)
+    ex.add_argument("--to", type=Path, default=Path("trained_model"))
+    te = sub.add_parser("tolerance-eval", help="plan the failed hard attempts with several path tolerances")
+    te.add_argument("--data", type=Path, required=True, help="hard dataset folder")
+    te.add_argument("--tolerances", type=float, nargs="+", default=[1, 5, 10, 20, 50], metavar="MM")
+    te.add_argument("--workers", type=int, default=8)
+    te.add_argument("--output", type=Path, default=Path("results/tolerance_eval"))
     pc = sub.add_parser("precheck-eval", help="measure the feasibility pre-check on whole datasets")
     pc.add_argument("--data", type=Path, nargs="+", required=True)
     pc.add_argument("--output", type=Path, default=Path("results/precheck_eval"))
@@ -395,7 +559,8 @@ def main() -> None:
     ev.add_argument("--output", type=Path, default=None)
     args = parser.parse_args()
     ok = {"plan": plan_command, "evaluate": evaluate, "sweep": sweep,
-          "precheck-eval": precheck_eval}[args.command](args)
+          "precheck-eval": precheck_eval, "tolerance-eval": tolerance_eval,
+          "export": export_model}[args.command](args)
     sys.exit(0 if ok else 1)
 
 

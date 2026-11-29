@@ -347,8 +347,8 @@ def trajectory_cost(q: Array, robot: RobotConfig, weights: ObjectiveWeights) -> 
 
 def solve_trajectory(path_xy: Array, q_start: Array, q_goal: Array,
                      cfg: GenerationConfig, initial: Array | None = None,
-                     proposal: Array | None = None, proposal_weight: float = 0.0
-                     ) -> tuple[Array | None, dict[str, Any]]:
+                     proposal: Array | None = None, proposal_weight: float = 0.0,
+                     path_tolerance: float = 0.0) -> tuple[Array | None, dict[str, Any]]:
     """Solve the rest-to-rest constrained trajectory problem and return solver diagnostics.
 
     ``q_start`` is always fixed.  ``q_goal`` is fixed only when ``cfg.fix_goal``
@@ -363,6 +363,12 @@ def solve_trajectory(path_xy: Array, q_start: Array, q_goal: Array,
     solution stays near the proposal where that costs little.  Hard
     constraints are unchanged.  The returned diagnostics "objective" includes
     this term; use trajectory_cost() for the plain objective.
+
+    ``path_tolerance`` (epsilon_p in document.txt, metres) replaces exact
+    tracking by ||p(q_k) - p_d,k|| <= epsilon_p at every free waypoint
+    (the permitted Cartesian deviation).  0 means exact tracking.  An
+    ``initial`` guess is required then, since the IK warm start needs a
+    reachable path (see workspace_projection).
     """
     robot, weights = cfg.robot, cfg.weights
     q_min, q_max, v_max, a_max, _ = robot.arrays()
@@ -426,11 +432,30 @@ def solve_trajectory(path_xy: Array, q_start: Array, q_goal: Array,
     acceleration_jac = np.kron(d2[:, free], np.eye(3)) / robot.dt ** 2
     inequality_jac = np.vstack((-velocity_jac, velocity_jac, -acceleration_jac, acceleration_jac))
 
+    def tolerance_constraint(x: Array) -> Array:
+        q = assemble(x)
+        error = forward_kinematics(q[free], robot.l1) - path_xy[free]
+        return path_tolerance ** 2 - np.sum(error * error, axis=1)
+
+    def tolerance_jacobian(x: Array) -> Array:
+        q = assemble(x)
+        error = forward_kinematics(q[free], robot.l1) - path_xy[free]
+        blocks = jacobian(q[free], robot.l1)
+        matrix = np.zeros((free_count, 3 * free_count))
+        for k in range(free_count):
+            matrix[k, 3 * k:3 * k + 3] = -2.0 * error[k] @ blocks[k]
+        return matrix
+
+    if path_tolerance > 0:
+        constraints = [{"type": "ineq", "fun": inequalities, "jac": lambda x: inequality_jac},
+                       {"type": "ineq", "fun": tolerance_constraint, "jac": tolerance_jacobian}]
+    else:
+        constraints = [{"type": "eq", "fun": equality, "jac": equality_jacobian},
+                       {"type": "ineq", "fun": inequalities, "jac": lambda x: inequality_jac}]
     bounds = Bounds(np.tile(q_min, free_count), np.tile(q_max, free_count))
     result = minimize(
         objective, initial[free].ravel(), jac=True, method="SLSQP", bounds=bounds,
-        constraints=[{"type": "eq", "fun": equality, "jac": equality_jacobian},
-                     {"type": "ineq", "fun": inequalities, "jac": lambda x: inequality_jac}],
+        constraints=constraints,
         options={"maxiter": cfg.solver_maxiter, "ftol": 1e-9, "disp": False},
     )
     diagnostics = {
@@ -548,6 +573,62 @@ def reachable_waypoints(path: Array, robot: RobotConfig, samples: int = 4001) ->
     theta2 = (np.arctan2(dy, dx) - theta1 + np.pi) % (2 * np.pi) - np.pi
     ok = (l2 >= q_min[2]) & (l2 <= q_max[2]) & (theta2 >= q_min[1]) & (theta2 <= q_max[1])
     return ok.any(axis=1)
+
+
+def _closest_in_reach(path: Array, robot: RobotConfig, theta1: Array) -> tuple[Array, Array, Array]:
+    """For every (waypoint, theta1) pair: the closest reachable point's distance, theta2 and l2.
+
+    With theta1 fixed, the end-effector lies in an annular sector around the
+    elbow (l2 within its range, theta2 within its range).  If the target's
+    direction is inside the angular range, the closest point has the same
+    direction and the clamped radius; otherwise it lies on the nearer boundary
+    ray, at the target's projection onto that ray clamped to the l2 range.
+    """
+    q_min, q_max, _, _, _ = robot.arrays()
+    ex, ey = robot.l1 * np.cos(theta1), robot.l1 * np.sin(theta1)
+    dx, dy = path[:, 0:1] - ex, path[:, 1:2] - ey
+    radius = np.hypot(dx, dy)
+    relative = (np.arctan2(dy, dx) - theta1 + np.pi) % (2 * np.pi) - np.pi
+    theta2 = np.clip(relative, q_min[1], q_max[1])
+    projected = radius * np.maximum(np.cos(relative - theta2), 0.0)  # = radius inside the range
+    l2 = np.clip(projected, q_min[2], q_max[2])
+    px = ex + l2 * np.cos(theta1 + theta2)
+    py = ey + l2 * np.sin(theta1 + theta2)
+    distance = np.hypot(px - path[:, 0:1], py - path[:, 1:2])
+    return distance, theta2, l2
+
+
+def workspace_distance(path: Array, robot: RobotConfig, samples: int = 4001) -> Array:
+    """Distance (m) from every waypoint to the reachable workspace (0 if reachable)."""
+    q_min, q_max, _, _, _ = robot.arrays()
+    theta1 = np.linspace(q_min[0], q_max[0], samples)[None, :]
+    return _closest_in_reach(np.asarray(path, dtype=float), robot, theta1)[0].min(axis=1)
+
+
+def workspace_projection(path: Array, q_start: Array, robot: RobotConfig,
+                         samples: int = 4001) -> tuple[Array, Array]:
+    """Joint trajectory to the closest reachable point of every waypoint, plus those distances.
+
+    Among equally close configurations (a whole theta1 interval when the
+    point is reachable) it takes theta1 nearest the previous waypoint's, so
+    the result is a continuous starting guess on the start configuration's
+    branch.  Waypoint 0 is the start configuration itself.
+    """
+    q_min, q_max, _, _, _ = robot.arrays()
+    path = np.asarray(path, dtype=float)
+    grid = np.linspace(q_min[0], q_max[0], samples)
+    distance, theta2, l2 = _closest_in_reach(path, robot, grid[None, :])
+    q = np.empty((len(path), 3))
+    q[0] = q_start
+    best = np.empty(len(path))
+    best[0] = 0.0
+    for k in range(1, len(path)):
+        near_best = distance[k] <= distance[k].min() + 1e-9
+        candidates = np.where(near_best)[0]
+        j = candidates[np.argmin(np.abs(grid[candidates] - q[k - 1, 0]))]
+        q[k] = (grid[j], theta2[k, j], l2[k, j])
+        best[k] = distance[k, j]
+    return q, best
 
 
 def _direct_ik_label(q_direct: Array, path_xy: Array, q_start: Array, cfg: GenerationConfig) -> dict[str, Any]:

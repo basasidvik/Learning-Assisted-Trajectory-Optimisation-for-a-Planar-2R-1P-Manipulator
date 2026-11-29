@@ -129,7 +129,8 @@ def plot_optimiser(rows: list[dict[str, str]], out: Path) -> None:
                         label=f"{NAMES[model]} (median {np.median(values):.3g})")
             ax.set_xlabel(xlabel)
             ax.set_ylabel("share of test tasks solved")
-            count = len({r['sample_id'] for r in selected})
+            # sample_ids repeat across combined datasets, so count (source, sample_id) pairs
+            count = len({(r.get("source", ""), r["sample_id"]) for r in selected})
             ax.set_title(f"{'All' if subset == 'all' else 'Jerk-prone'} test tasks ({count})")
             ax.grid(alpha=0.3)
             ax.legend(fontsize=8, loc="lower right")
