@@ -114,4 +114,14 @@ model's best-validation seed.
 .venv/bin/python planner.py plan --model results/jerk20k_theta1 --start 0.3 -0.8 0.35 --path my_path.csv --output my_trajectory.csv
 # Whole test split: validity, fallback use, infeasible tasks, timing vs. IK-only
 .venv/bin/python planner.py evaluate --model results/jerk20k_theta1 --data data/generated_v3 --workers 14
+# Compare proposal weights (lambda_p) for both models on the test split
+.venv/bin/python planner.py sweep --model results/jerk20k_theta1 --data data/generated_v3 --workers 14
 ```
+
+`--proposal-weight` (λ_p, default 0) adds λ_p·Σ‖S_q(q_k − q̂_k)‖² to the refinement
+objective, so the result stays near the NN proposal q̂; hard constraints are
+unchanged and the IK fallback always uses λ_p = 0. λ_p = 0 uses the proposal
+only as the starting guess and gives the optimum. On the 20k test split, larger
+λ_p trades trajectory cost for speed (λ_p = 1: ~25% faster, median cost +5%)
+with feasibility unaffected; it is a design choice, not something the
+optimiser can pick itself.

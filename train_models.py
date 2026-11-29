@@ -379,11 +379,15 @@ def raw_metrics(q_hat: Array, q_true: Array, path: Array, cfg: dg.GenerationConf
 
 
 def refine_with_fallback(path: Array, q_start: Array, initial: Array | None,
-                         gen_cfg: dg.GenerationConfig) -> tuple[Array | None, dict[str, Any]]:
+                         gen_cfg: dg.GenerationConfig, proposal_weight: float = 0.0
+                         ) -> tuple[Array | None, dict[str, Any]]:
     """Refine an initial guess with the constrained optimiser; never trust it blindly.
 
     1. Refine from ``initial`` (the NN proposal) and validate independently.
-    2. If that fails, retry from the IK warm start (the generator's method).
+       With ``proposal_weight`` (lambda_p) > 0 the objective also rewards
+       staying near the proposal (document.txt, "Proposal refinement").
+    2. If that fails, retry from the IK warm start with the plain objective
+       (no proposal term, so it cannot be what blocks feasibility).
     3. If that fails too, return None: the task is reported infeasible, and
        the NN proposal is never presented as a valid trajectory.
     ``initial=None`` runs step 2 directly (the IK baseline).
@@ -393,7 +397,9 @@ def refine_with_fallback(path: Array, q_start: Array, initial: Array | None,
     started = time.perf_counter()
     attempts = [("nn", initial), ("ik", None)] if initial is not None else [("ik", None)]
     for name, guess in attempts:
-        q, diagnostics = dg.solve_trajectory(path, q_start, q_start, gen_cfg, initial=guess)
+        q, diagnostics = dg.solve_trajectory(path, q_start, q_start, gen_cfg, initial=guess,
+                                             proposal=guess, proposal_weight=proposal_weight if guess is not None
+                                             else 0.0)
         info["iterations"] += int(diagnostics.get("iterations", 0) or 0)
         valid = q is not None and dg.validate_trajectory(q, path, gen_cfg, q_start)[0]
         if name == attempts[0][0]:
@@ -408,8 +414,9 @@ def refine_with_fallback(path: Array, q_start: Array, initial: Array | None,
 
 def refine_task(task: tuple) -> dict[str, float]:
     """Refine one test task from a given initial guess (None = IK baseline), with IK fallback."""
-    path, q_start, initial, label_cost, gen_cfg = task
-    q, info = refine_with_fallback(path, q_start, initial, gen_cfg)
+    path, q_start, initial, label_cost, gen_cfg = task[:5]
+    proposal_weight = task[5] if len(task) > 5 else 0.0
+    q, info = refine_with_fallback(path, q_start, initial, gen_cfg, proposal_weight)
     valid = q is not None
     cost = dg.trajectory_cost(q, gen_cfg.robot, gen_cfg.weights) if valid else float("nan")
     return {"refined_valid": float(valid), "refine_first_attempt_valid": float(info["first_attempt_valid"]),

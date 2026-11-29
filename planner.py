@@ -65,8 +65,10 @@ class Planner:
     """Loads one trained model and plans trajectories with it."""
 
     def __init__(self, model_dir: Path, model: str = "with", seed: int | None = None,
-                 generator_config: Path | None = None, device: str | None = None) -> None:
+                 generator_config: Path | None = None, device: str | None = None,
+                 proposal_weight: float = 0.0) -> None:
         import torch
+        self.proposal_weight = proposal_weight  # lambda_p: pull of the refinement towards the proposal
         self.model_dir = Path(model_dir)
         self.cfg = tm.TrainConfig(**json.loads((self.model_dir / "train_config.json").read_text(encoding="utf-8")))
         config_path = generator_config or self.model_dir / "generator_config.json"
@@ -131,9 +133,9 @@ class Planner:
         started = time.perf_counter()
         proposal = self.propose(q_start, path)[0]
         proposal_seconds = time.perf_counter() - started
-        q, info = tm.refine_with_fallback(path, q_start, proposal, self.gen_cfg)
+        q, info = tm.refine_with_fallback(path, q_start, proposal, self.gen_cfg, self.proposal_weight)
         info.update(proposal_seconds=proposal_seconds, total_seconds=time.perf_counter() - started,
-                    model=f"{self.model_name}_seed{self.seed}")
+                    model=f"{self.model_name}_seed{self.seed}", proposal_weight=self.proposal_weight)
         if q is not None:
             info["metrics"] = dg.validate_trajectory(q, path, self.gen_cfg, q_start)[1]
             info["cost"] = dg.trajectory_cost(q, self.gen_cfg.robot, self.gen_cfg.weights)
@@ -145,12 +147,20 @@ class Planner:
 # --------------------------------------------------------------------------
 
 def _refine_job(job: tuple) -> dict[str, Any]:
-    sample_id, path, q_start, proposal, gen_cfg = job
-    q, info = tm.refine_with_fallback(path, q_start, proposal, gen_cfg)
-    return {"sample_id": sample_id, "feasible": q is not None, "source": info["source"],
-            "fallback_used": info["fallback_used"], "first_attempt_valid": info["first_attempt_valid"],
-            "iterations": info["iterations"], "refine_seconds": round(info["seconds"], 4),
-            "cost": dg.trajectory_cost(q, gen_cfg.robot, gen_cfg.weights) if q is not None else float("nan")}
+    sample_id, path, q_start, proposal, gen_cfg = job[:5]
+    proposal_weight = job[5] if len(job) > 5 else 0.0
+    q, info = tm.refine_with_fallback(path, q_start, proposal, gen_cfg, proposal_weight)
+    row = {"sample_id": sample_id, "feasible": q is not None, "source": info["source"],
+           "fallback_used": info["fallback_used"], "first_attempt_valid": info["first_attempt_valid"],
+           "iterations": info["iterations"], "refine_seconds": round(info["seconds"], 4),
+           "cost": dg.trajectory_cost(q, gen_cfg.robot, gen_cfg.weights) if q is not None else float("nan")}
+    if q is not None:  # smoothness of the final (refined) trajectory
+        metrics = dg.validate_trajectory(q, path, gen_cfg, q_start)[1]
+        scale = np.asarray(gen_cfg.robot.q_scale)
+        row.update(start_stop_accel_ratio=metrics["max_boundary_acceleration_ratio"],
+                   peak_jerk=float(np.abs(dg.rest_jerks(q, gen_cfg.robot.dt)).max()),
+                   distance_to_proposal=float(np.sqrt(np.mean(((q - proposal) * scale) ** 2))))
+    return row
 
 
 def _ik_job(job: tuple) -> float:
@@ -160,8 +170,69 @@ def _ik_job(job: tuple) -> float:
     return time.perf_counter() - started
 
 
+def sweep(args: argparse.Namespace) -> bool:
+    """Try several lambda_p values for both models on the test split; one summary row each."""
+    data = tm.load_dataset(args.data)
+    with (args.model / "split.csv").open(newline="", encoding="utf-8") as handle:
+        split_rows = [r for r in csv.DictReader(handle) if r["split"] == "test"]
+    test_ids = {int(r["sample_id"]) for r in split_rows}
+    jerk_prone = {int(r["sample_id"]) for r in split_rows if r.get("has_v2_jerk_pair") == "1"}
+    idx = np.array([i for i, s in enumerate(data["sample_id"]) if int(s) in test_ids])
+    gen_cfg = dg._load_config(args.data / "config.json")
+    label_cost = {int(data["sample_id"][i]): dg.trajectory_cost(data["q"][i], gen_cfg.robot, gen_cfg.weights)
+                  for i in idx}
+    summary, all_rows = [], []
+    with ProcessPoolExecutor(max_workers=args.workers) as pool:
+        for which in ("without", "with"):
+            planner = Planner(args.model, which, None, args.data / "config.json")
+            proposals = planner.propose(data["q"][idx, 0], data["path"][idx])
+            for weight in args.weights:
+                print(f"{which}_seed{planner.seed}, lambda_p = {weight} ...", flush=True)
+                jobs = [(int(data["sample_id"][i]), data["path"][i], data["q"][i, 0], proposals[k], gen_cfg, weight)
+                        for k, i in enumerate(idx)]
+                rows = list(pool.map(_refine_job, jobs, chunksize=16))
+                for r in rows:
+                    r.update(model=which, seed=planner.seed, proposal_weight=weight,
+                             jerk_prone=r["sample_id"] in jerk_prone,
+                             cost_ratio=r["cost"] / label_cost[r["sample_id"]])
+                all_rows += rows
+                for subset in ("all", "jerk_prone"):
+                    sel = [r for r in rows if subset == "all" or r["jerk_prone"]]
+                    ok = [r for r in sel if r["feasible"]]
+                    ratio = np.array([r["cost_ratio"] for r in ok])
+                    summary.append({
+                        "model": which, "proposal_weight": weight, "subset": subset, "tasks": len(sel),
+                        "feasible": np.mean([r["feasible"] for r in sel]),
+                        "fallback_used": int(sum(r["fallback_used"] for r in sel)),
+                        "cost_ratio_median": float(np.median(ratio)),
+                        "cost_ratio_p95": float(np.percentile(ratio, 95)),
+                        "cost_over_1pct": float(np.mean(ratio > 1.01)),
+                        "start_stop_accel_median": float(np.median([r["start_stop_accel_ratio"] for r in ok])),
+                        "peak_jerk_median": float(np.median([r["peak_jerk"] for r in ok])),
+                        "distance_to_proposal_median": float(np.median([r["distance_to_proposal"] for r in ok])),
+                        "iterations_median": float(np.median([r["iterations"] for r in sel])),
+                        "seconds_median": float(np.median([r["refine_seconds"] for r in sel])),
+                    })
+    out = args.output or args.model / "proposal_weight_sweep"
+    out.mkdir(parents=True, exist_ok=True)
+    tm._write_csv(out / "sweep_per_task.csv", all_rows)
+    tm._write_csv(out / "sweep_summary.csv", summary)
+    for subset in ("all", "jerk_prone"):
+        print(f"\n=== {subset} test tasks ===")
+        print(f"{'model':8s} {'lambda_p':>8s} {'feasible':>8s} {'fallbk':>6s} {'cost med':>9s} {'cost p95':>9s} "
+              f"{'>1%':>6s} {'acc/lim':>8s} {'jerk':>7s} {'dist':>7s} {'iters':>6s} {'sec':>6s}")
+        for s in summary:
+            if s["subset"] == subset:
+                print(f"{s['model']:8s} {s['proposal_weight']:8g} {s['feasible']:8.2%} {s['fallback_used']:6d} "
+                      f"{s['cost_ratio_median']:9.4f} {s['cost_ratio_p95']:9.4f} {s['cost_over_1pct']:6.1%} "
+                      f"{s['start_stop_accel_median']:8.3f} {s['peak_jerk_median']:7.2f} "
+                      f"{s['distance_to_proposal_median']:7.4f} {s['iterations_median']:6.0f} {s['seconds_median']:6.3f}")
+    return True
+
+
 def evaluate(args: argparse.Namespace) -> bool:
-    planner = Planner(args.model, args.which, args.seed, args.data / "config.json")
+    planner = Planner(args.model, args.which, args.seed, args.data / "config.json",
+                      proposal_weight=args.proposal_weight)
     data = tm.load_dataset(args.data)
     with (args.model / "split.csv").open(newline="", encoding="utf-8") as handle:
         test_ids = {int(r["sample_id"]) for r in csv.DictReader(handle) if r["split"] == "test"}
@@ -171,8 +242,8 @@ def evaluate(args: argparse.Namespace) -> bool:
     started = time.perf_counter()
     proposals = planner.propose(data["q"][idx, 0], data["path"][idx])
     proposal_seconds = (time.perf_counter() - started) / len(idx)
-    jobs = [(int(data["sample_id"][i]), data["path"][i], data["q"][i, 0], proposals[k], planner.gen_cfg)
-            for k, i in enumerate(idx)]
+    jobs = [(int(data["sample_id"][i]), data["path"][i], data["q"][i, 0], proposals[k], planner.gen_cfg,
+             planner.proposal_weight) for k, i in enumerate(idx)]
     with ProcessPoolExecutor(max_workers=args.workers) as pool:
         rows = list(pool.map(_refine_job, jobs, chunksize=16))
         ik_seconds = list(pool.map(_ik_job, [(data["path"][i], data["q"][i, 0], planner.gen_cfg) for i in idx],
@@ -204,7 +275,8 @@ def evaluate(args: argparse.Namespace) -> bool:
 
 
 def plan_command(args: argparse.Namespace) -> bool:
-    planner = Planner(args.model, args.which, args.seed, args.data / "config.json" if args.data else None)
+    planner = Planner(args.model, args.which, args.seed, args.data / "config.json" if args.data else None,
+                      proposal_weight=args.proposal_weight)
     with args.path.open(newline="", encoding="utf-8") as handle:
         path = np.array([[float(r["x_d"]), float(r["y_d"])] for r in csv.DictReader(handle)])
     result = planner.plan(np.array(args.start), path)
@@ -232,6 +304,14 @@ def main() -> None:
         p.add_argument("--which", default="with", choices=("with", "without"),
                        help="model variant (default: trained with the v2 jerk pairs)")
         p.add_argument("--seed", type=int, default=None, help="default: best validation seed")
+        p.add_argument("--proposal-weight", type=float, default=0.0,
+                       help="lambda_p: how strongly refinement stays near the NN proposal (0 = starting guess only)")
+    sw = sub.add_parser("sweep", help="compare lambda_p values for both models on the test split")
+    sw.add_argument("--model", type=Path, required=True)
+    sw.add_argument("--data", type=Path, required=True)
+    sw.add_argument("--weights", type=float, nargs="+", default=[0.0, 0.01, 0.1, 1.0])
+    sw.add_argument("--workers", type=int, default=8)
+    sw.add_argument("--output", type=Path, default=None)
     plan = sub.choices["plan"]
     plan.add_argument("--start", type=float, nargs=3, required=True, metavar=("THETA1", "THETA2", "L2"))
     plan.add_argument("--path", type=Path, required=True, help="CSV with columns x_d, y_d")
@@ -243,7 +323,7 @@ def main() -> None:
     ev.add_argument("--workers", type=int, default=8)
     ev.add_argument("--output", type=Path, default=None)
     args = parser.parse_args()
-    ok = plan_command(args) if args.command == "plan" else evaluate(args)
+    ok = {"plan": plan_command, "evaluate": evaluate, "sweep": sweep}[args.command](args)
     sys.exit(0 if ok else 1)
 
 

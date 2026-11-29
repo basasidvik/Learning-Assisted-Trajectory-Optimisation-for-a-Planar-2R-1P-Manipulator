@@ -317,7 +317,9 @@ def trajectory_cost(q: Array, robot: RobotConfig, weights: ObjectiveWeights) -> 
 
 
 def solve_trajectory(path_xy: Array, q_start: Array, q_goal: Array,
-                     cfg: GenerationConfig, initial: Array | None = None) -> tuple[Array | None, dict[str, Any]]:
+                     cfg: GenerationConfig, initial: Array | None = None,
+                     proposal: Array | None = None, proposal_weight: float = 0.0
+                     ) -> tuple[Array | None, dict[str, Any]]:
     """Solve the rest-to-rest constrained trajectory problem and return solver diagnostics.
 
     ``q_start`` is always fixed.  ``q_goal`` is fixed only when ``cfg.fix_goal``
@@ -326,6 +328,12 @@ def solve_trajectory(path_xy: Array, q_start: Array, q_goal: Array,
 
     ``initial`` (n, 3) replaces the IK warm start, e.g. with an NN proposal;
     it is clipped to the joint bounds and need not be feasible.
+
+    ``proposal`` with ``proposal_weight`` (lambda_p in document.txt) adds
+    lambda_p * sum_k ||S_q (q_k - proposal_k)||^2 to the objective, so the
+    solution stays near the proposal where that costs little.  Hard
+    constraints are unchanged.  The returned diagnostics "objective" includes
+    this term; use trajectory_cost() for the plain objective.
     """
     robot, weights = cfg.robot, cfg.weights
     q_min, q_max, v_max, a_max, _ = robot.arrays()
@@ -351,8 +359,16 @@ def solve_trajectory(path_xy: Array, q_start: Array, q_goal: Array,
     operators = _difference_operators(n)
     d1, d2, _ = operators
 
+    scale = robot.arrays()[4]
+    anchor = None if proposal is None or proposal_weight <= 0 else np.asarray(proposal, dtype=float)
+
     def objective(x: Array) -> tuple[float, Array]:
-        cost, gradient = trajectory_cost_and_gradient(assemble(x), robot, weights, operators)
+        q = assemble(x)
+        cost, gradient = trajectory_cost_and_gradient(q, robot, weights, operators)
+        if anchor is not None:
+            offset = (q - anchor) * scale
+            cost += proposal_weight * float(np.sum(offset * offset))
+            gradient = gradient + 2.0 * proposal_weight * offset * scale
         return cost, gradient[free].ravel()
 
     def equality(x: Array) -> Array:

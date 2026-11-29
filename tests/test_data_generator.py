@@ -49,8 +49,8 @@ def test_refinement_falls_back_to_ik_and_reports_infeasible(monkeypatch):
     real_solve = data_generator.solve_trajectory
 
     # 1. Refinement from the NN proposal fails -> IK fallback is used and succeeds.
-    def fail_from_proposal(path_xy, qs, qg, c, initial=None):
-        return (None, {"reason": "forced"}) if initial is not None else real_solve(path_xy, qs, qg, c)
+    def fail_from_proposal(path_xy, qs, qg, c, initial=None, **kwargs):
+        return (None, {"reason": "forced"}) if initial is not None else real_solve(path_xy, qs, qg, c, **kwargs)
     monkeypatch.setattr(data_generator, "solve_trajectory", fail_from_proposal)
     q, info = train_models.refine_with_fallback(path, q_start, proposal, cfg)
     assert q is not None and info["source"] == "ik" and info["fallback_used"]
@@ -65,6 +65,26 @@ def test_refinement_falls_back_to_ik_and_reports_infeasible(monkeypatch):
     monkeypatch.setattr(data_generator, "solve_trajectory", real_solve)
     q, info = train_models.refine_with_fallback(path, q_start, proposal, cfg)
     assert q is not None and info["source"] == "nn" and not info["fallback_used"]
+
+
+def test_proposal_term_pulls_solution_towards_proposal():
+    from data_generator import solve_trajectory
+    cfg = GenerationConfig(waypoints=21)
+    record = next(r for r in (generate_candidate(a, cfg) for a in range(1, 20)) if r["kind"] == "accepted")
+    path, q_start, optimum = record["path_xy"], record["q_start"], record["q_trajectory"]
+    # A feasible-but-different proposal: the optimum with theta1 shifted along the redundant direction.
+    from train_models import complete_from_theta1
+    shift = 0.03 * np.sin(np.linspace(0, np.pi, 21))
+    proposal = complete_from_theta1((optimum[:, 0] + shift)[None], path[None], cfg.robot.l1,
+                                    optimum[None, 0, 1])[0]
+    scale = np.asarray(cfg.robot.q_scale)
+    distance = lambda q: float(np.sqrt(np.mean(((q - proposal) * scale) ** 2)))
+    q0, _ = solve_trajectory(path, q_start, q_start, cfg, initial=proposal)
+    q1, _ = solve_trajectory(path, q_start, q_start, cfg, initial=proposal, proposal=proposal, proposal_weight=10.0)
+    assert q0 is not None and q1 is not None
+    assert validate_trajectory(q1, path, cfg, q_start)[0]          # hard constraints still hold
+    assert distance(q1) < 0.5 * distance(q0)                       # stays closer to the proposal
+    assert trajectory_cost(q1, cfg.robot, cfg.weights) >= trajectory_cost(q0, cfg.robot, cfg.weights) - 1e-9
 
 
 def test_rest_jerks_are_zero_for_a_stationary_robot():
