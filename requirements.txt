@@ -1,2 +1,7 @@
 numpy>=1.26
 scipy>=1.11
+matplotlib>=3.8
+pytest>=8
+# NN training / planner. For an NVIDIA GPU install the CUDA build, e.g.:
+#   pip install torch --index-url https://download.pytorch.org/whl/cu128
+torch>=2.5

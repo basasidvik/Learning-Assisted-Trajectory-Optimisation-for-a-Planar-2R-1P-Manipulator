@@ -11,6 +11,12 @@ manipulator described in `document.txt`. For each sample it:
 3. solves the constrained trajectory optimisation with the start
    configuration fixed and the **final configuration chosen by the optimiser**
    (`--fix-goal` fixes it instead);
+   The objective weighs movement effort, acceleration, jerk (including the
+   jerk of starting from and stopping to rest), Jacobian conditioning and
+   joint-limit margin; weights are in `ObjectiveWeights` and saved to
+   `config.json`. The jerk term (weight 100, added in dataset version 3)
+   stops the arm from snapping out of a poorly conditioned start posture at
+   the acceleration limit;
 4. keeps the sample only if an independent validator confirms tracking, joint
    bounds, velocity limits, and rest-to-rest acceleration limits (including
    start-up from rest and stopping to rest).
@@ -21,8 +27,8 @@ python3 -m venv .venv
 .venv/bin/python -m pip install --upgrade pip
 .venv/bin/python -m pip install -r requirements.txt
 
-.venv/bin/python data_generator.py generate --output data/generated_v2 --samples 500 --waypoints 31 --workers 8
-.venv/bin/python data_generator.py inspect --output data/generated_v2
+.venv/bin/python data_generator.py generate --output data/generated_v3 --samples 500 --waypoints 31 --workers 8
+.venv/bin/python data_generator.py inspect --output data/generated_v3
 ```
 
 On Windows PowerShell, activate the virtual environment with
@@ -40,6 +46,11 @@ The existing `.venv` in this folder was created under WSL, so run it from WSL.
 | `failure_paths.csv` | The Cartesian path of each rejected attempt (for a later feasibility classifier). |
 | `config.json` | Exact generation settings. |
 
+Each run makes at most `--max-attempts` attempts; by default this is twice the
+number of samples still missing (at least 100), which is ample at the current
+~99.8% acceptance rate. If a run stops short, re-run the same command to
+resume.
+
 `generate` resumes an interrupted run in the same directory, and refuses to
 add to a directory generated with different settings, so datasets are never
 mixed. `inspect` re-validates every saved trajectory from the CSV files and
@@ -49,6 +60,58 @@ The implementation is kinematic: it enforces Cartesian tracking,
 configuration, velocity, and acceleration limits. It does not yet model motor
 torque, link dynamics, or obstacles.
 
-The optimiser uses SciPy SLSQP, which is CPU-only. Use `--workers` to solve
-independent candidate paths in parallel; set it to the number of CPU cores you
-wish to use (for example, `--workers 8`).
+The optimiser uses SciPy SLSQP (CPU-only) with exact gradients of the
+objective and constraints, typically ~0.2–0.5 s per trajectory. Use `--workers` to
+solve independent candidate paths in parallel; set it to the number of CPU
+cores you wish to use (for example, `--workers 8`). The script limits each
+process to one BLAS thread, which is fastest for these small problems.
+
+## Jerky negative examples (`jerk_pairs.py`)
+
+The v2 dataset holds the same tasks solved *without* the jerk penalty; on
+poorly conditioned start postures that optimum leaves the start at the
+acceleration limit. These labels are used as negative examples in training.
+
+```bash
+# Automated check that the current code reproduces the saved v2 labels (PASS/FAIL, exit code)
+.venv/bin/python jerk_pairs.py check --v2 data/generated_v2 --v3 data/generated_v3 --output results/jerk_recipe_check --samples 300 --workers 12
+# Solve every v3 task beyond the v2 range with the v2 recipe, then verify automatically
+.venv/bin/python jerk_pairs.py generate --v2 data/generated_v2 --v3 data/generated_v3 --output data/generated_v2_recipe_extra --workers 14
+.venv/bin/python jerk_pairs.py verify --v2 data/generated_v2 --v3 data/generated_v3 --output data/generated_v2_recipe_extra
+```
+
+## NN training and comparison (`train_models.py`)
+
+Trains two proposal networks per seed on a fixed 70/15/15 train/validation/test
+split: `without` (v3 labels only) and `with` (v3 plus a margin penalty that
+pushes predictions away from the jerky label of the same task). Runs in
+parallel on the GPU; the test split is then evaluated on raw proposals and
+after optimiser refinement (with IK fallback). Results are CSV files plus
+graphs (`plot_convergence.py`).
+
+```bash
+.venv/bin/python train_models.py --data data/generated_v3 \
+    --jerk-data data/generated_v2 data/generated_v2_recipe_extra \
+    --output results/jerk20k_theta1 --seeds 5 --jobs 4 --workers 14
+.venv/bin/python plot_convergence.py --results results/jerk20k_theta1
+```
+
+`--output-mode theta1` (default) predicts only θ₁ per waypoint and completes θ₂
+and l₂ exactly from the path, so proposals always lie on the path;
+`--output-mode joint` predicts all three joints (path-error weight
+`--fk-weight`).
+
+## Planner (`planner.py`)
+
+The main pipeline from `document.txt`: NN proposal → constrained optimisation →
+independent verification. If refinement from the NN proposal fails, it retries
+from the IK warm start; if that fails too, the task is reported infeasible and
+the NN proposal is never returned as valid. By default it uses the `with`
+model's best-validation seed.
+
+```bash
+# One task: start configuration + CSV with columns x_d, y_d (31 rows, first = start position)
+.venv/bin/python planner.py plan --model results/jerk20k_theta1 --start 0.3 -0.8 0.35 --path my_path.csv --output my_trajectory.csv
+# Whole test split: validity, fallback use, infeasible tasks, timing vs. IK-only
+.venv/bin/python planner.py evaluate --model results/jerk20k_theta1 --data data/generated_v3 --workers 14
+```

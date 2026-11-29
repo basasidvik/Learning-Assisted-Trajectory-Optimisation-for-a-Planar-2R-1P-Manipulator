@@ -4,8 +4,73 @@ import numpy as np
 
 from data_generator import (
     GenerationConfig, RobotConfig, forward_kinematics, generate_candidate, generate_dataset,
-    inspect_dataset, jacobian, rest_accelerations, time_scaling, validate_trajectory,
+    inspect_dataset, jacobian, rest_accelerations, rest_jerks, time_scaling, trajectory_cost,
+    trajectory_cost_and_gradient, validate_trajectory,
 )
+
+
+def test_cost_gradient_matches_finite_difference():
+    cfg = GenerationConfig()
+    rng = np.random.default_rng(0)
+    # Includes a short second link so the conditioning penalty is active.
+    q = np.column_stack((np.linspace(0.3, 1.1, 8), np.linspace(-1.2, 0.4, 8), np.linspace(0.09, 0.5, 8)))
+    q += rng.normal(0, 0.01, q.shape)
+    _, gradient = trajectory_cost_and_gradient(q, cfg.robot, cfg.weights)
+    numerical = np.zeros_like(q)
+    step = 1e-6
+    for index in np.ndindex(q.shape):
+        offset = np.zeros_like(q)
+        offset[index] = step
+        numerical[index] = (trajectory_cost(q + offset, cfg.robot, cfg.weights) -
+                            trajectory_cost(q - offset, cfg.robot, cfg.weights)) / (2 * step)
+    np.testing.assert_allclose(gradient, numerical, rtol=1e-6, atol=1e-8)
+
+
+def test_theta1_completion_lies_exactly_on_the_path():
+    from train_models import complete_from_theta1
+    robot = RobotConfig()
+    rng = np.random.default_rng(1)
+    q = np.column_stack((rng.uniform(-2, 2, 12), rng.uniform(-2, 2, 12), rng.uniform(0.1, 0.65, 12)))
+    path = forward_kinematics(q, robot.l1)[None]
+    completed = complete_from_theta1(q[None, :, 0], path, robot.l1, q[None, 0, 1])[0]
+    np.testing.assert_allclose(forward_kinematics(completed, robot.l1), path[0], atol=1e-12)
+    # A perturbed theta1 still lands exactly on the path (the redundant direction).
+    shifted = complete_from_theta1(q[None, :, 0] + 0.05, path, robot.l1, q[None, 0, 1])[0]
+    np.testing.assert_allclose(forward_kinematics(shifted, robot.l1), path[0], atol=1e-12)
+
+
+def test_refinement_falls_back_to_ik_and_reports_infeasible(monkeypatch):
+    import data_generator
+    import train_models
+    cfg = GenerationConfig(waypoints=21)
+    record = next(r for r in (generate_candidate(a, cfg) for a in range(1, 20)) if r["kind"] == "accepted")
+    path, q_start = record["path_xy"], record["q_start"]
+    proposal = record["q_trajectory"]
+    real_solve = data_generator.solve_trajectory
+
+    # 1. Refinement from the NN proposal fails -> IK fallback is used and succeeds.
+    def fail_from_proposal(path_xy, qs, qg, c, initial=None):
+        return (None, {"reason": "forced"}) if initial is not None else real_solve(path_xy, qs, qg, c)
+    monkeypatch.setattr(data_generator, "solve_trajectory", fail_from_proposal)
+    q, info = train_models.refine_with_fallback(path, q_start, proposal, cfg)
+    assert q is not None and info["source"] == "ik" and info["fallback_used"]
+    assert validate_trajectory(q, path, cfg, q_start)[0]
+
+    # 2. Both attempts fail -> infeasible is reported, never the raw proposal.
+    monkeypatch.setattr(data_generator, "solve_trajectory", lambda *a, **k: (None, {"reason": "forced"}))
+    q, info = train_models.refine_with_fallback(path, q_start, proposal, cfg)
+    assert q is None and info["source"] == "none"
+
+    # 3. Normal case: the proposal refines directly, no fallback.
+    monkeypatch.setattr(data_generator, "solve_trajectory", real_solve)
+    q, info = train_models.refine_with_fallback(path, q_start, proposal, cfg)
+    assert q is not None and info["source"] == "nn" and not info["fallback_used"]
+
+
+def test_rest_jerks_are_zero_for_a_stationary_robot():
+    q = np.repeat(np.array([[0.2, -0.4, 0.35]]), 6, axis=0)
+    assert rest_jerks(q, 0.1).shape == (7, 3)
+    assert np.all(rest_jerks(q, 0.1) == 0.0)
 
 
 def test_analytical_jacobian_matches_finite_difference():

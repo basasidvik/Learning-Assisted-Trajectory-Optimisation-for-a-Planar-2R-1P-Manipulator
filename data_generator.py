@@ -41,7 +41,15 @@ from __future__ import annotations
 import argparse
 import csv
 import json
+import os
 import sys
+
+# The matrices here are tiny, so multi-threaded BLAS only adds overhead, and
+# with --workers it oversubscribes the CPU (each process spawning a thread per
+# core made solves ~15x slower).  Must be set before numpy is imported; an
+# explicit value in the environment still wins.
+for _variable in ("OMP_NUM_THREADS", "OPENBLAS_NUM_THREADS", "MKL_NUM_THREADS"):
+    os.environ.setdefault(_variable, "1")
 from concurrent.futures import ProcessPoolExecutor
 from dataclasses import asdict, dataclass, field
 from pathlib import Path
@@ -52,7 +60,7 @@ from scipy.optimize import Bounds, least_squares, minimize
 
 
 Array = np.ndarray
-DATASET_VERSION = 2
+DATASET_VERSION = 3
 
 
 @dataclass
@@ -77,6 +85,10 @@ class RobotConfig:
 class ObjectiveWeights:
     effort: float = 1.0
     smoothness: float = 0.12
+    # Penalises third differences (jerk), including the jerk of starting from
+    # and stopping to rest.  Without it the optimiser escapes a poorly
+    # conditioned start posture at the acceleration limit in one step.
+    jerk: float = 100.0
     conditioning: float = 0.004
     limits: float = 0.01
     condition_target: float = 3.0
@@ -86,7 +98,8 @@ class ObjectiveWeights:
 class GenerationConfig:
     samples: int = 100
     waypoints: int = 31
-    max_attempts: int = 2000
+    # Attempt cap for one run; None means 2x the samples still missing (min 100).
+    max_attempts: int | None = None
     seed: int = 7
     solver_maxiter: int = 500
     tracking_tolerance: float = 1e-5
@@ -157,6 +170,18 @@ def rest_accelerations(q: Array, dt: float) -> Array:
     """
     padded = np.vstack((q[:1], q, q[-1:]))
     return (padded[2:] - 2.0 * padded[1:-1] + padded[:-2]) / dt ** 2
+
+
+def rest_jerks(q: Array, dt: float) -> Array:
+    """Third differences assuming rest before q_0 and after q_N (two held copies each side). Shape (n+1, 3)."""
+    padded = np.vstack((q[:1], q[:1], q, q[-1:], q[-1:]))
+    return np.diff(padded, n=3, axis=0) / dt ** 3
+
+
+def _difference_operators(n: int) -> tuple[Array, Array, Array]:
+    """Matrices D1, D2, D3 with velocities(q, 1) == D1 @ q, rest_accelerations(q, 1) == D2 @ q, etc."""
+    identity = np.eye(n)
+    return velocities(identity, 1.0), rest_accelerations(identity, 1.0), rest_jerks(identity, 1.0)
 
 
 # --------------------------------------------------------------------------
@@ -248,35 +273,69 @@ def _warm_start(path_xy: Array, q_start: Array, q_goal: Array, cfg: GenerationCo
     return result
 
 
-def trajectory_cost(q: Array, robot: RobotConfig, weights: ObjectiveWeights) -> float:
-    """Weighted effort + smoothness (incl. start/stop) + conditioning + joint-limit cost."""
+def trajectory_cost_and_gradient(q: Array, robot: RobotConfig, weights: ObjectiveWeights,
+                                 operators: tuple[Array, Array, Array] | None = None) -> tuple[float, Array]:
+    """Weighted effort + smoothness + jerk (incl. start/stop) + conditioning + joint-limit cost.
+
+    Returns the cost and its exact gradient with respect to q (shape (n, 3)).
+    The conditioning gradient uses central differences per waypoint, which is
+    exact to ~1e-9 because each condition number depends only on its own q_k.
+    """
+    q = np.asarray(q, dtype=float)
     q_min, q_max, _, _, scale = robot.arrays()
-    dq = np.diff(q, axis=0) * scale
-    d2q = rest_accelerations(q, 1.0) * scale
-    effort = float(np.sum(dq * dq))
-    smoothness = float(np.sum(d2q * d2q))
-    condition_penalty = float(np.sum(np.maximum(0.0, condition_numbers(q, robot) - weights.condition_target) ** 2))
-    midpoint, half_range = (q_min + q_max) / 2.0, (q_max - q_min) / 2.0
-    # A bounded soft penalty keeps the solver away from limits without singular barriers.
-    limit_penalty = float(np.sum(((q - midpoint) / half_range) ** 8))
-    return (weights.effort * effort + weights.smoothness * smoothness +
-            weights.conditioning * condition_penalty + weights.limits * limit_penalty)
+    d1, d2, d3 = operators if operators is not None else _difference_operators(len(q))
+    cost, gradient = 0.0, np.zeros_like(q)
+    # Quadratic terms w * ||(D q) * scale||^2 (unit time step, as in document.txt).
+    for weight, operator in ((weights.effort, d1), (weights.smoothness, d2), (weights.jerk, d3)):
+        if weight:
+            residual = (operator @ q) * scale
+            cost += weight * float(np.sum(residual * residual))
+            gradient += 2.0 * weight * (operator.T @ (residual * scale))
+    if weights.conditioning:
+        excess = condition_numbers(q, robot) - weights.condition_target
+        active = np.maximum(0.0, excess)
+        cost += weights.conditioning * float(np.sum(active * active))
+        if np.any(active > 0):
+            step = 1e-6
+            for j in range(3):
+                offset = np.zeros(3)
+                offset[j] = step
+                derivative = (condition_numbers(q + offset, robot) - condition_numbers(q - offset, robot)) / (2 * step)
+                gradient[:, j] += weights.conditioning * 2.0 * active * derivative
+    if weights.limits:
+        midpoint, half_range = (q_min + q_max) / 2.0, (q_max - q_min) / 2.0
+        # A bounded soft penalty keeps the solver away from limits without singular barriers.
+        normalised = (q - midpoint) / half_range
+        cost += weights.limits * float(np.sum(normalised ** 8))
+        gradient += weights.limits * 8.0 * normalised ** 7 / half_range
+    return cost, gradient
+
+
+def trajectory_cost(q: Array, robot: RobotConfig, weights: ObjectiveWeights) -> float:
+    """Total objective value of a trajectory (see trajectory_cost_and_gradient)."""
+    return trajectory_cost_and_gradient(q, robot, weights)[0]
 
 
 def solve_trajectory(path_xy: Array, q_start: Array, q_goal: Array,
-                     cfg: GenerationConfig) -> tuple[Array | None, dict[str, Any]]:
+                     cfg: GenerationConfig, initial: Array | None = None) -> tuple[Array | None, dict[str, Any]]:
     """Solve the rest-to-rest constrained trajectory problem and return solver diagnostics.
 
     ``q_start`` is always fixed.  ``q_goal`` is fixed only when ``cfg.fix_goal``
     is set; otherwise it is used only for reachability and the final
     configuration is optimised subject to reaching ``path_xy[-1]``.
+
+    ``initial`` (n, 3) replaces the IK warm start, e.g. with an NN proposal;
+    it is clipped to the joint bounds and need not be feasible.
     """
     robot, weights = cfg.robot, cfg.weights
     q_min, q_max, v_max, a_max, _ = robot.arrays()
     n = len(path_xy)
-    initial = _warm_start(path_xy, q_start, q_goal, cfg)
     if initial is None:
-        return None, {"reason": "warm_start_ik_failed"}
+        initial = _warm_start(path_xy, q_start, q_goal, cfg)
+        if initial is None:
+            return None, {"reason": "warm_start_ik_failed"}
+    else:
+        initial = np.clip(np.asarray(initial, dtype=float), q_min, q_max)
 
     free = slice(1, n - 1) if cfg.fix_goal else slice(1, n)
     free_count = (n - 2) if cfg.fix_goal else (n - 1)
@@ -289,12 +348,24 @@ def solve_trajectory(path_xy: Array, q_start: Array, q_goal: Array,
         q[free] = x.reshape(free_count, 3)
         return q
 
-    def objective(x: Array) -> float:
-        return trajectory_cost(assemble(x), robot, weights)
+    operators = _difference_operators(n)
+    d1, d2, _ = operators
+
+    def objective(x: Array) -> tuple[float, Array]:
+        cost, gradient = trajectory_cost_and_gradient(assemble(x), robot, weights, operators)
+        return cost, gradient[free].ravel()
 
     def equality(x: Array) -> Array:
         q = assemble(x)
         return (forward_kinematics(q[free], robot.l1) - path_xy[free]).ravel()
+
+    def equality_jacobian(x: Array) -> Array:
+        # Waypoint k's position depends only on q_k: block-diagonal 2x3 Jacobians.
+        blocks = jacobian(assemble(x)[free], robot.l1)
+        matrix = np.zeros((2 * free_count, 3 * free_count))
+        for k, block in enumerate(blocks):
+            matrix[2 * k:2 * k + 2, 3 * k:3 * k + 3] = block
+        return matrix
 
     def inequalities(x: Array) -> Array:
         q = assemble(x)
@@ -305,10 +376,16 @@ def solve_trajectory(path_xy: Array, q_start: Array, q_goal: Array,
             (a_max - acceleration).ravel(), (a_max + acceleration).ravel(),
         ]
 
+    # Velocity and acceleration are linear in q, so their Jacobian is constant.
+    velocity_jac = np.kron(d1[:, free], np.eye(3)) / robot.dt
+    acceleration_jac = np.kron(d2[:, free], np.eye(3)) / robot.dt ** 2
+    inequality_jac = np.vstack((-velocity_jac, velocity_jac, -acceleration_jac, acceleration_jac))
+
     bounds = Bounds(np.tile(q_min, free_count), np.tile(q_max, free_count))
     result = minimize(
-        objective, initial[free].ravel(), method="SLSQP", bounds=bounds,
-        constraints=[{"type": "eq", "fun": equality}, {"type": "ineq", "fun": inequalities}],
+        objective, initial[free].ravel(), jac=True, method="SLSQP", bounds=bounds,
+        constraints=[{"type": "eq", "fun": equality, "jac": equality_jacobian},
+                     {"type": "ineq", "fun": inequalities, "jac": lambda x: inequality_jac}],
         options={"maxiter": cfg.solver_maxiter, "ftol": 1e-9, "disp": False},
     )
     diagnostics = {
@@ -348,6 +425,7 @@ def validate_trajectory(q: Array, path_xy: Array, cfg: GenerationConfig,
         "max_velocity_violation": velocity_violation,
         "max_acceleration_violation": acceleration_violation,
         "max_boundary_acceleration_ratio": float(np.max(boundary_acceleration)),
+        "max_jerk_scaled": float(np.max(np.abs(rest_jerks(q, cfg.robot.dt)) / a_max) * cfg.robot.dt),
         "start_state_error": start_error,
         "goal_state_error": goal_error,
         "max_condition_number": float(np.max(kappa)),
@@ -394,7 +472,7 @@ def generate_candidate(attempt: int, cfg: GenerationConfig) -> dict[str, Any]:
 
 METRIC_COLUMNS = [
     "max_tracking_error", "max_bound_violation", "max_velocity_violation",
-    "max_acceleration_violation", "max_boundary_acceleration_ratio",
+    "max_acceleration_violation", "max_boundary_acceleration_ratio", "max_jerk_scaled",
     "start_state_error", "goal_state_error", "max_condition_number", "mean_condition_number",
 ]
 SAMPLE_COLUMNS = [
@@ -563,12 +641,14 @@ def generate_dataset(output: Path, cfg: GenerationConfig, workers: int = 1) -> N
     if accepted:
         print(f"resuming: {accepted} accepted samples, last attempt {previous_attempt}", flush=True)
     attempts_this_run = 0
+    max_attempts = (cfg.max_attempts if cfg.max_attempts is not None
+                    else max(100, 2 * (cfg.samples - accepted)))
 
     workers = max(1, workers)
     executor = ProcessPoolExecutor(max_workers=workers) if workers > 1 else None
     try:
-        while accepted < cfg.samples and attempts_this_run < cfg.max_attempts:
-            batch_size = min(2 * workers, cfg.max_attempts - attempts_this_run)
+        while accepted < cfg.samples and attempts_this_run < max_attempts:
+            batch_size = min(2 * workers, max_attempts - attempts_this_run)
             attempt_ids = list(range(previous_attempt + attempts_this_run + 1,
                                      previous_attempt + attempts_this_run + batch_size + 1))
             attempts_this_run += batch_size
@@ -590,7 +670,8 @@ def generate_dataset(output: Path, cfg: GenerationConfig, workers: int = 1) -> N
 
     if accepted < cfg.samples:
         raise RuntimeError(f"Only generated {accepted}/{cfg.samples} examples after "
-                           f"{attempts_this_run} new attempts.")
+                           f"{attempts_this_run} new attempts. Saved samples are kept; run the "
+                           f"same command again (optionally with a larger --max-attempts) to resume.")
 
 
 # --------------------------------------------------------------------------
@@ -600,7 +681,10 @@ def generate_dataset(output: Path, cfg: GenerationConfig, workers: int = 1) -> N
 def _load_config(path: Path) -> GenerationConfig:
     raw = json.loads(path.read_text(encoding="utf-8"))
     robot = RobotConfig(**{k: tuple(v) if isinstance(v, list) else v for k, v in raw.pop("robot").items()})
-    weights = ObjectiveWeights(**raw.pop("weights"))
+    weights_raw = raw.pop("weights")
+    # Datasets before version 3 had no jerk term; the current default must not leak in.
+    weights_raw.setdefault("jerk", 0.0)
+    weights = ObjectiveWeights(**weights_raw)
     return GenerationConfig(robot=robot, weights=weights, **raw)
 
 
@@ -679,7 +763,8 @@ def main() -> None:
     generate = subparsers.choices["generate"]
     generate.add_argument("--samples", type=int, default=100)
     generate.add_argument("--waypoints", type=int, default=31)
-    generate.add_argument("--max-attempts", type=int, default=2000)
+    generate.add_argument("--max-attempts", type=int, default=None,
+                          help="Attempt cap for this run (default: 2x the samples still missing, min 100).")
     generate.add_argument("--seed", type=int, default=7)
     generate.add_argument("--workers", type=int, default=1,
                           help="Independent CPU solver processes (default: 1).")
