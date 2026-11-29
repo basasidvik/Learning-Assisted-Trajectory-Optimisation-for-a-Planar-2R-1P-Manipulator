@@ -46,6 +46,23 @@ The existing `.venv` in this folder was created under WSL, so run it from WSL.
 | `failure_paths.csv` | The Cartesian path of each rejected attempt (for a later feasibility classifier). |
 | `config.json` | Exact generation settings. |
 
+### Hard tasks for detour planning (`--difficulty hard`)
+
+```bash
+.venv/bin/python data_generator.py generate --output data/generated_hard --difficulty hard --samples 10000 --workers 14
+.venv/bin/python data_generator.py inspect --output data/generated_hard
+```
+
+Starts near the joint limits, large joint moves, strong curves and arcs around
+the base. Each attempt is labelled in `detour_labels.csv`: `direct_ok`
+(conventional waypoint-by-waypoint IK is already valid), `needs_detour` (IK
+fails, the optimiser finds a valid trajectory), `unreachable_path` (a waypoint
+lies outside the reachable workspace: proven infeasible) or
+`no_solution_found` (reachable, but no valid trajectory from four starting
+guesses). `inspect` recomputes every IK verdict and reachability certificate.
+The 10k run gave 4,603 `needs_detour`, 5,397 `direct_ok`, 674
+`unreachable_path` and 23 `no_solution_found`.
+
 Each run makes at most `--max-attempts` attempts; by default this is twice the
 number of samples still missing (at least 100), which is ample at the current
 ~99.8% acceptance rate. If a run stops short, re-run the same command to

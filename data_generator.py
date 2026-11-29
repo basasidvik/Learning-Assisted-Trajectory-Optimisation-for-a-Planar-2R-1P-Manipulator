@@ -105,6 +105,10 @@ class GenerationConfig:
     tracking_tolerance: float = 1e-5
     constraint_tolerance: float = 2e-5
     fix_goal: bool = False
+    # "standard": the v3 task distribution.  "hard": tasks for detour planning
+    # (starts near joint limits, large joint moves, strong curves, arcs around
+    # the base), labelled with the direct conventional-IK result (detour_labels.csv).
+    difficulty: str = "standard"
     dataset_version: int = DATASET_VERSION
     robot: RobotConfig = field(default_factory=RobotConfig)
     weights: ObjectiveWeights = field(default_factory=ObjectiveWeights)
@@ -188,17 +192,27 @@ def _difference_operators(n: int) -> tuple[Array, Array, Array]:
 # Scenario sampling
 # --------------------------------------------------------------------------
 
-def _sample_endpoints(rng: np.random.Generator, robot: RobotConfig) -> tuple[Array, Array]:
+# Task-distribution settings per difficulty: (limit margin fraction, max joint move,
+# max path curve amplitude [m], probability of an arc around the base).
+_DIFFICULTY = {
+    "standard": (0.12, (0.85, 0.95, 0.18), 0.25, 0.0),
+    "hard": (0.02, (1.6, 1.8, 0.40), 0.40, 0.25),
+}
+
+
+def _sample_endpoints(rng: np.random.Generator, robot: RobotConfig,
+                      difficulty: str = "standard") -> tuple[Array, Array]:
     """Sample a start configuration and a nearby reference goal configuration.
 
     The reference goal only defines a goal position that is guaranteed to be
     reachable; unless ``fix_goal`` is set, the optimiser chooses the final
     configuration itself.
     """
+    margin_fraction, max_move, _, _ = _DIFFICULTY[difficulty]
     q_min, q_max, _, _, _ = robot.arrays()
-    margin = 0.12 * (q_max - q_min)
+    margin = margin_fraction * (q_max - q_min)
     start = rng.uniform(q_min + margin, q_max - margin)
-    max_delta = np.array([0.85, 0.95, 0.18])
+    max_delta = np.array(max_move)
     goal = np.clip(start + rng.uniform(-max_delta, max_delta), q_min + margin, q_max - margin)
     return start, goal
 
@@ -209,9 +223,23 @@ def time_scaling(n: int) -> Array:
     return 10.0 * t ** 3 - 15.0 * t ** 4 + 6.0 * t ** 5
 
 
-def make_cartesian_path(start_xy: Array, goal_xy: Array, n: int, rng: np.random.Generator) -> tuple[Array, str]:
-    """Create a rest-to-rest line, arc-like Bezier, or sinusoidal path with fixed endpoints."""
+def make_cartesian_path(start_xy: Array, goal_xy: Array, n: int, rng: np.random.Generator,
+                        difficulty: str = "standard") -> tuple[Array, str]:
+    """Create a rest-to-rest line, arc-like Bezier, or sinusoidal path with fixed endpoints.
+
+    The "hard" distribution also draws arcs around the robot base (polar
+    interpolation) and stronger curves.  The "standard" distribution draws
+    exactly the same random numbers as before, so existing datasets resume
+    identically.
+    """
+    _, _, amplitude_cap, arc_probability = _DIFFICULTY[difficulty]
     s = time_scaling(n)
+    if arc_probability and rng.random() < arc_probability:
+        r0, r1 = float(np.linalg.norm(start_xy)), float(np.linalg.norm(goal_xy))
+        a0 = float(np.arctan2(start_xy[1], start_xy[0]))
+        sweep = (float(np.arctan2(goal_xy[1], goal_xy[0])) - a0 + np.pi) % (2 * np.pi) - np.pi
+        radius, angle = r0 + s * (r1 - r0), a0 + s * sweep
+        return np.column_stack((radius * np.cos(angle), radius * np.sin(angle))), "arc"
     chord = goal_xy - start_xy
     length = float(np.linalg.norm(chord))
     if length < 1e-9:
@@ -219,7 +247,8 @@ def make_cartesian_path(start_xy: Array, goal_xy: Array, n: int, rng: np.random.
     normal = np.array([-chord[1], chord[0]]) / length
     family = rng.choice(["line", "bezier", "sine"], p=[0.35, 0.35, 0.30]).item()
     line = start_xy[None, :] + s[:, None] * chord
-    maximum_amplitude = min(0.25, 0.55 * length)
+    maximum_amplitude = (min(amplitude_cap, 0.55 * length) if difficulty == "standard"
+                         else min(amplitude_cap, 0.8 * length))
     # Short endpoint moves still need a valid, proportionally small curve.
     amplitude = rng.uniform(0.15 * maximum_amplitude, maximum_amplitude) * rng.choice([-1.0, 1.0])
     if family == "line":
@@ -456,29 +485,147 @@ def validate_trajectory(q: Array, path_xy: Array, cfg: GenerationConfig,
     return feasible, metrics
 
 
+# --------------------------------------------------------------------------
+# Conventional IK and reachability (used to label hard tasks)
+# --------------------------------------------------------------------------
+
+def _secondary_gradient(q: Array, robot: RobotConfig, condition_weight: float) -> Array:
+    """Gradient of h(q) = sum(((q - mid) / half)^2) + condition_weight * kappa(q)."""
+    q_min, q_max, _, _, _ = robot.arrays()
+    mid, half = (q_min + q_max) / 2.0, (q_max - q_min) / 2.0
+    gradient = 2.0 * (q - mid) / half ** 2
+    if condition_weight:
+        step = 1e-6
+        offsets = np.eye(3) * step
+        kappa = condition_numbers(np.vstack((q + offsets, q - offsets)), robot)
+        gradient = gradient + condition_weight * (kappa[:3] - kappa[3:]) / (2 * step)
+    return gradient
+
+
+def resolved_rate_ik(path: Array, q_start: Array, robot: RobotConfig, null_space_gain: float = 0.0,
+                     condition_weight: float = 0.1, newton_steps: int = 8, tolerance: float = 1e-9) -> Array:
+    """Conventional waypoint-by-waypoint differential IK with a weighted pseudo-inverse.
+
+    Joint changes are measured in scaled coordinates (S_q), the same metric
+    as the optimiser's effort term.  With ``null_space_gain`` > 0 the first
+    step at each waypoint adds -gain * (I - J+ J) * grad h in the null space
+    (gradient projection).  Results are clipped to the joint bounds; clipping
+    can cost tracking accuracy, which the validator reports.
+    """
+    q_min, q_max, _, _, scale = robot.arrays()
+    trajectory = np.empty((len(path), 3))
+    trajectory[0] = q = np.asarray(q_start, dtype=float).copy()
+    for k in range(1, len(path)):
+        for step in range(newton_steps):
+            error = path[k] - forward_kinematics(q, robot.l1)
+            if step > 0 and np.linalg.norm(error) < tolerance:
+                break
+            j_scaled = jacobian(q, robot.l1) * scale
+            pinv = np.linalg.pinv(j_scaled)
+            du = pinv @ error
+            if null_space_gain and step == 0:
+                projector = np.eye(3) - pinv @ j_scaled
+                du = du - null_space_gain * projector @ (scale * _secondary_gradient(q, robot, condition_weight))
+            q = np.clip(q + scale * du, q_min, q_max)
+        trajectory[k] = q
+    return trajectory
+
+
+def reachable_waypoints(path: Array, robot: RobotConfig, samples: int = 4001) -> Array:
+    """Exact per-waypoint reachability within the joint limits (boolean per waypoint).
+
+    For a fixed theta1 the configuration reaching p is unique: l2 = |p - elbow|
+    and theta1 + theta2 = atan2(p - elbow).  A point is reachable if some
+    theta1 in its range gives theta2 and l2 within their ranges.  The theta1
+    sweep is dense (4001 values over 5 rad); a point declared unreachable is
+    outside the workspace up to that resolution.
+    """
+    q_min, q_max, _, _, _ = robot.arrays()
+    theta1 = np.linspace(q_min[0], q_max[0], samples)[None, :]
+    dx = path[:, 0:1] - robot.l1 * np.cos(theta1)
+    dy = path[:, 1:2] - robot.l1 * np.sin(theta1)
+    l2 = np.hypot(dx, dy)
+    theta2 = (np.arctan2(dy, dx) - theta1 + np.pi) % (2 * np.pi) - np.pi
+    ok = (l2 >= q_min[2]) & (l2 <= q_max[2]) & (theta2 >= q_min[1]) & (theta2 <= q_max[1])
+    return ok.any(axis=1)
+
+
+def _direct_ik_label(q_direct: Array, path_xy: Array, q_start: Array, cfg: GenerationConfig) -> dict[str, Any]:
+    valid, metrics = validate_trajectory(q_direct, path_xy, cfg, q_start)
+    reasons = [name for name, bad in (
+        ("path", metrics["max_tracking_error"] > cfg.tracking_tolerance),
+        ("bounds", metrics["max_bound_violation"] > cfg.constraint_tolerance),
+        ("velocity", metrics["max_velocity_violation"] > cfg.constraint_tolerance),
+        ("acceleration", metrics["max_acceleration_violation"] > cfg.constraint_tolerance)) if bad]
+    return {"direct_ik_valid": bool(valid), "direct_ik_failure": "+".join(reasons),
+            "direct_ik_path_error_mm": 1000 * metrics["max_tracking_error"],
+            "direct_ik_cost": trajectory_cost(q_direct, cfg.robot, cfg.weights)}
+
+
+def _solve_multistart(path_xy: Array, q_start: Array, q_goal: Array, q_direct: Array,
+                      cfg: GenerationConfig) -> tuple[Array | None, dict[str, Any], str]:
+    """Hard tasks: try several starting guesses until one gives a valid trajectory."""
+    from dataclasses import replace
+    fixed = replace(cfg, fix_goal=True)
+    starts = [("continuation", lambda: None),
+              ("interpolation", lambda: _warm_start(path_xy, q_start, q_goal, fixed)),
+              ("joint_line", lambda: np.linspace(q_start, q_goal, len(path_xy))),
+              ("direct_ik", lambda: q_direct)]
+    solver: dict[str, Any] = {}
+    for name, make in starts:
+        initial = make()
+        if name != "continuation" and initial is None:
+            continue
+        q, solver = solve_trajectory(path_xy, q_start, q_goal, cfg, initial=initial)
+        if q is not None and validate_trajectory(q, path_xy, cfg, q_start, q_goal)[0]:
+            return q, solver, name
+    return None, solver, ""
+
+
 def generate_candidate(attempt: int, cfg: GenerationConfig) -> dict[str, Any]:
     """Create, solve, and validate one deterministic candidate scenario.
 
     This function has no filesystem side effects, so it is safe to execute in
     a worker process. The parent process is the only writer of dataset files.
+
+    Hard tasks are additionally labelled for detour planning: the direct
+    conventional-IK trajectory is validated, the optimiser tries several
+    starting guesses, and failed tasks get an exact reachability check.
     """
     rng = np.random.default_rng(np.random.SeedSequence([cfg.seed, attempt]))
-    q_start, q_goal = _sample_endpoints(rng, cfg.robot)
+    q_start, q_goal = _sample_endpoints(rng, cfg.robot, cfg.difficulty)
     path_xy, path_family = make_cartesian_path(
         forward_kinematics(q_start, cfg.robot.l1), forward_kinematics(q_goal, cfg.robot.l1),
-        cfg.waypoints, rng,
+        cfg.waypoints, rng, cfg.difficulty,
     )
     record: dict[str, Any] = {"attempt": attempt, "path_family": path_family,
                               "q_start": q_start, "q_goal": q_goal, "path_xy": path_xy}
-    q, solver = solve_trajectory(path_xy, q_start, q_goal, cfg)
+    if cfg.difficulty == "standard":
+        q, solver = solve_trajectory(path_xy, q_start, q_goal, cfg)
+    else:
+        q_direct = resolved_rate_ik(path_xy, q_start, cfg.robot)
+        record["detour"] = _direct_ik_label(q_direct, path_xy, q_start, cfg)
+        q, solver, solved_from = _solve_multistart(path_xy, q_start, q_goal, q_direct, cfg)
+        record["detour"]["solved_from"] = solved_from
     record["solver"] = solver
     if q is None:
         record["kind"] = "solver_failure"
-        return record
-    valid, metrics = validate_trajectory(q, path_xy, cfg, q_start, q_goal)
-    record["metrics"] = metrics
-    record["q_trajectory"] = q
-    record["kind"] = "accepted" if valid else "validation_failure"
+    else:
+        valid, metrics = validate_trajectory(q, path_xy, cfg, q_start, q_goal)
+        record["metrics"] = metrics
+        record["q_trajectory"] = q
+        record["kind"] = "accepted" if valid else "validation_failure"
+    if "detour" in record:
+        label = record["detour"]
+        if record["kind"] == "accepted":
+            label["category"] = "direct_ok" if label["direct_ik_valid"] else "needs_detour"
+            label["direct_ik_cost_ratio"] = label["direct_ik_cost"] / trajectory_cost(q, cfg.robot, cfg.weights)
+            label["unreachable_waypoints"] = 0
+        else:
+            unreachable = int((~reachable_waypoints(path_xy, cfg.robot)).sum())
+            label["unreachable_waypoints"] = unreachable
+            label["category"] = "unreachable_path" if unreachable else "no_solution_found"
+            label["direct_ik_cost_ratio"] = ""
     return record
 
 
@@ -504,6 +651,15 @@ FAILURE_COLUMNS = [
     *METRIC_COLUMNS,
 ]
 FAILURE_PATH_COLUMNS = ["attempt", "k", "x_d", "y_d"]
+# Hard datasets only: one row per attempt (accepted or failed).
+#   category: direct_ok          conventional IK already valid
+#             needs_detour       conventional IK invalid, optimiser found a valid trajectory
+#             unreachable_path   some waypoint lies outside the reachable workspace (proven infeasible)
+#             no_solution_found  all waypoints reachable, but no valid trajectory from any start
+DETOUR_COLUMNS = [  # first two columns are never empty (the reader treats empty ones as half-written)
+    "attempt", "category", "sample_id", "direct_ik_valid", "direct_ik_failure", "direct_ik_path_error_mm",
+    "direct_ik_cost_ratio", "solved_from", "unreachable_waypoints",
+]
 
 
 class DatasetFiles:
@@ -514,6 +670,7 @@ class DatasetFiles:
         self.trajectories = output / "trajectories.csv"
         self.failures = output / "failures.csv"
         self.failure_paths = output / "failure_paths.csv"
+        self.detour_labels = output / "detour_labels.csv"
 
 
 def _read_rows(path: Path, columns: list[str]) -> tuple[list[dict[str, str]], bool]:
@@ -571,9 +728,11 @@ def _recover(files: DatasetFiles) -> tuple[int, int]:
             raise RuntimeError(f"{files.samples} sample_id sequence is broken at row {index}.")
     sample_ids = {row["sample_id"] for row in samples}
     failure_ids = {row["attempt"] for row in failures}
+    finished_attempts = {row["attempt"] for row in samples} | failure_ids
     for path, columns, key, valid in (
         (files.trajectories, TRAJECTORY_COLUMNS, "sample_id", sample_ids),
         (files.failure_paths, FAILURE_PATH_COLUMNS, "attempt", failure_ids),
+        (files.detour_labels, DETOUR_COLUMNS, "attempt", finished_attempts),
     ):
         rows, damaged = _read_rows(path, columns)
         kept = [row for row in rows if row[key] in valid]
@@ -588,6 +747,7 @@ def _check_config(files: DatasetFiles, cfg: GenerationConfig) -> None:
     current = json.loads(json.dumps(asdict(cfg)))  # tuples -> lists, as stored on disk
     if files.config.exists():
         previous = json.loads(files.config.read_text(encoding="utf-8"))
+        previous.setdefault("difficulty", "standard")  # datasets made before the setting existed
         differing = sorted(k for k in set(previous) | set(current)
                            if k not in _RESUMABLE_KEYS and previous.get(k) != current.get(k))
         if differing:
@@ -613,7 +773,17 @@ def _start_goal_values(record: dict[str, Any], l1: float) -> dict[str, float]:
             "goal_x": path_xy[-1, 0], "goal_y": path_xy[-1, 1]}
 
 
+def _persist_label(files: DatasetFiles, record: dict[str, Any], sample_id: int | str) -> None:
+    """Hard datasets: write the detour label before the row that marks the attempt complete."""
+    if "detour" in record:
+        label = record["detour"]
+        _append(files.detour_labels, DETOUR_COLUMNS, [{
+            "attempt": record["attempt"], "sample_id": sample_id,
+            **{c: label.get(c, "") for c in DETOUR_COLUMNS if c not in ("attempt", "sample_id")}}])
+
+
 def _persist_accepted(files: DatasetFiles, record: dict[str, Any], sample_id: int, cfg: GenerationConfig) -> None:
+    _persist_label(files, record, sample_id)
     q, path_xy = record["q_trajectory"], record["path_xy"]
     dt = cfg.robot.dt
     _append(files.trajectories, TRAJECTORY_COLUMNS, [
@@ -635,6 +805,7 @@ def _persist_accepted(files: DatasetFiles, record: dict[str, Any], sample_id: in
 
 
 def _persist_failure(files: DatasetFiles, record: dict[str, Any], cfg: GenerationConfig) -> None:
+    _persist_label(files, record, "")
     path_xy = record["path_xy"]
     _append(files.failure_paths, FAILURE_PATH_COLUMNS, [
         {"attempt": record["attempt"], "k": k, "x_d": path_xy[k, 0], "y_d": path_xy[k, 1]}
@@ -704,6 +875,64 @@ def _load_config(path: Path) -> GenerationConfig:
     return GenerationConfig(robot=robot, weights=weights, **raw)
 
 
+def _inspect_detour_labels(files: DatasetFiles, cfg: GenerationConfig, samples: list[dict[str, str]],
+                           failures: list[dict[str, str]]) -> tuple[dict[str, Any], list[str]]:
+    """Check the hard-task labels independently: one per attempt, consistent, and recomputable."""
+    problems: list[str] = []
+    labels, damaged = _read_rows(files.detour_labels, DETOUR_COLUMNS)
+    if damaged:
+        problems.append("partially written detour labels (run generate again to repair)")
+    by_attempt = {r["attempt"]: r for r in labels}
+    if len(by_attempt) != len(labels):
+        problems.append("duplicate detour labels")
+    expected = {r["attempt"] for r in samples} | {r["attempt"] for r in failures}
+    if set(by_attempt) != expected:
+        problems.append(f"detour labels cover {len(set(by_attempt) & expected)} of {len(expected)} attempts")
+    # Recompute the direct conventional-IK verdict for every accepted sample.
+    trajectories, _ = _read_rows(files.trajectories, TRAJECTORY_COLUMNS)
+    paths: dict[str, list[list[float]]] = {}
+    for row in trajectories:
+        paths.setdefault(row["sample_id"], []).append([float(row["x_d"]), float(row["y_d"])])
+    for sample in samples:
+        label = by_attempt.get(sample["attempt"])
+        if label is None:
+            continue
+        if label["category"] not in ("direct_ok", "needs_detour") or label["sample_id"] != sample["sample_id"]:
+            problems.append(f"sample {sample['sample_id']}: label {label['category']} inconsistent with acceptance")
+            continue
+        path = np.array(paths[sample["sample_id"]])
+        q_start = np.array([float(sample[c]) for c in ("start_theta1", "start_theta2", "start_l2")])
+        direct_valid = validate_trajectory(resolved_rate_ik(path, q_start, cfg.robot), path, cfg, q_start)[0]
+        if direct_valid != (label["direct_ik_valid"] == "True") or \
+                (label["category"] == "needs_detour") == direct_valid:
+            problems.append(f"sample {sample['sample_id']}: direct IK verdict does not reproduce")
+    # Recompute the reachability certificate for every failed attempt.
+    failure_paths, _ = _read_rows(files.failure_paths, FAILURE_PATH_COLUMNS)
+    fpaths: dict[str, list[list[float]]] = {}
+    for row in failure_paths:
+        fpaths.setdefault(row["attempt"], []).append([float(row["x_d"]), float(row["y_d"])])
+    for failure in failures:
+        label = by_attempt.get(failure["attempt"])
+        if label is None:
+            continue
+        unreachable = int((~reachable_waypoints(np.array(fpaths.get(failure["attempt"], [])), cfg.robot)).sum())
+        expected_category = "unreachable_path" if unreachable else "no_solution_found"
+        if label["category"] != expected_category or int(label["unreachable_waypoints"]) != unreachable:
+            problems.append(f"attempt {failure['attempt']}: reachability label does not reproduce")
+    counts = {c: sum(1 for r in labels if r["category"] == c)
+              for c in ("direct_ok", "needs_detour", "unreachable_path", "no_solution_found")}
+    reasons: dict[str, int] = {}
+    for r in labels:
+        if r["category"] == "needs_detour":
+            reasons[r["direct_ik_failure"]] = reasons.get(r["direct_ik_failure"], 0) + 1
+    solved_from: dict[str, int] = {}
+    for r in labels:
+        if r["solved_from"]:
+            solved_from[r["solved_from"]] = solved_from.get(r["solved_from"], 0) + 1
+    return {"categories": counts, "direct_ik_failure_reasons_in_needs_detour": reasons,
+            "solved_from_start": solved_from}, problems
+
+
 def inspect_dataset(output: Path) -> bool:
     """Re-validate every saved trajectory from the CSV files; print a JSON report; return True if clean."""
     files = DatasetFiles(output)
@@ -750,6 +979,11 @@ def inspect_dataset(output: Path) -> bool:
     if grouped:
         problems.append(f"{len(grouped)} trajectories have no summary row")
 
+    detour_report = None
+    if cfg.difficulty != "standard":
+        detour_report, detour_problems = _inspect_detour_labels(files, cfg, samples, failures)
+        problems += detour_problems
+
     attempts = len(samples) + len(failures)
     report = {
         "location": str(output.resolve()),
@@ -762,6 +996,7 @@ def inspect_dataset(output: Path) -> bool:
         "failure_reasons": {r: sum(1 for f in failures if f["reason"] == r)
                             for r in sorted({f["reason"] for f in failures})},
         "worst_metrics": worst,
+        **({"difficulty": cfg.difficulty, "detour_labels": detour_report} if detour_report else {}),
         "problems": problems[:50],
         "problem_count": len(problems),
         "valid": not problems,
@@ -786,6 +1021,8 @@ def main() -> None:
                           help="Independent CPU solver processes (default: 1).")
     generate.add_argument("--fix-goal", action="store_true",
                           help="Fix the final configuration instead of letting the optimiser choose it.")
+    generate.add_argument("--difficulty", choices=tuple(_DIFFICULTY), default="standard",
+                          help="hard: tasks for detour planning, labelled in detour_labels.csv.")
 
     args = parser.parse_args()
     if args.command == "inspect":
@@ -794,7 +1031,7 @@ def main() -> None:
         parser.error("--waypoints must be at least 3")
     generate_dataset(args.output, GenerationConfig(samples=args.samples, waypoints=args.waypoints,
                                                     max_attempts=args.max_attempts, seed=args.seed,
-                                                    fix_goal=args.fix_goal),
+                                                    fix_goal=args.fix_goal, difficulty=args.difficulty),
                      workers=args.workers)
 
 

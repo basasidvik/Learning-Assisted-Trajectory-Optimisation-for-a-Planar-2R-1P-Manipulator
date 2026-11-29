@@ -50,47 +50,8 @@ Array = np.ndarray
 # Conventional IK
 # --------------------------------------------------------------------------
 
-def _secondary_gradient(q: Array, robot: dg.RobotConfig, condition_weight: float) -> Array:
-    """Gradient of h(q) = sum(((q - mid) / half)^2) + condition_weight * kappa(q)."""
-    q_min, q_max, _, _, _ = robot.arrays()
-    mid, half = (q_min + q_max) / 2.0, (q_max - q_min) / 2.0
-    gradient = 2.0 * (q - mid) / half ** 2
-    if condition_weight:
-        step = 1e-6
-        offsets = np.eye(3) * step
-        kappa = dg.condition_numbers(np.vstack((q + offsets, q - offsets)), robot)
-        gradient = gradient + condition_weight * (kappa[:3] - kappa[3:]) / (2 * step)
-    return gradient
-
-
-def resolved_rate_ik(path: Array, q_start: Array, robot: dg.RobotConfig, null_space_gain: float = 0.0,
-                     condition_weight: float = 0.1, newton_steps: int = 8, tolerance: float = 1e-9) -> Array:
-    """Waypoint-by-waypoint differential IK with a weighted pseudo-inverse.
-
-    Joint changes are measured in scaled coordinates (S_q), the same metric
-    as the optimiser's effort term.  With ``null_space_gain`` > 0 the first
-    step at each waypoint adds -gain * (I - J+ J) * grad h in the null space,
-    which moves the arm along the path's redundant direction only.
-    Results are clipped to the joint bounds (clipping can cost tracking
-    accuracy; the validator reports it).
-    """
-    q_min, q_max, _, _, scale = robot.arrays()
-    trajectory = np.empty((len(path), 3))
-    trajectory[0] = q = np.asarray(q_start, dtype=float).copy()
-    for k in range(1, len(path)):
-        for step in range(newton_steps):
-            error = path[k] - dg.forward_kinematics(q, robot.l1)
-            if step > 0 and np.linalg.norm(error) < tolerance:
-                break
-            j_scaled = dg.jacobian(q, robot.l1) * scale          # J S_q
-            pinv = np.linalg.pinv(j_scaled)
-            du = pinv @ error
-            if null_space_gain and step == 0:
-                projector = np.eye(3) - pinv @ j_scaled
-                du = du - null_space_gain * projector @ (scale * _secondary_gradient(q, robot, condition_weight))
-            q = np.clip(q + scale * du, q_min, q_max)
-        trajectory[k] = q
-    return trajectory
+# The IK itself lives in data_generator.py (it also labels the hard dataset).
+resolved_rate_ik = dg.resolved_rate_ik
 
 
 # --------------------------------------------------------------------------

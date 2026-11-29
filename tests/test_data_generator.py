@@ -101,6 +101,40 @@ def test_conventional_ik_tracks_the_path():
     assert np.max(np.abs(plain - nulled)) > 1e-4
 
 
+def test_reachability_certificate():
+    from data_generator import reachable_waypoints
+    robot = RobotConfig()
+    rng = np.random.default_rng(3)
+    q_min, q_max, *_ = robot.arrays()
+    inside = forward_kinematics(rng.uniform(q_min, q_max, (50, 3)), robot.l1)
+    assert reachable_waypoints(inside, robot).all()
+    too_far = np.array([[robot.l1 + q_max[2] + 0.01, 0.0]])  # beyond full extension
+    assert not reachable_waypoints(too_far, robot).any()
+
+
+def test_hard_dataset_is_labelled_and_inspectable(tmp_path):
+    out = tmp_path / "hard"
+    cfg = GenerationConfig(samples=6, waypoints=11, max_attempts=40, difficulty="hard")
+    generate_dataset(out, cfg)
+    with (out / "detour_labels.csv").open(newline="") as handle:
+        labels = list(csv.DictReader(handle))
+    with (out / "samples.csv").open(newline="") as handle:
+        samples = list(csv.DictReader(handle))
+    assert len(samples) == 6
+    assert {r["category"] for r in labels} <= {"direct_ok", "needs_detour", "unreachable_path", "no_solution_found"}
+    accepted = [r for r in labels if r["sample_id"]]
+    assert len(accepted) == 6 and all(r["category"] in ("direct_ok", "needs_detour") for r in accepted)
+    # Failed attempts must keep their labels too (empty sample_id is not a half-written row).
+    from data_generator import _persist_failure, DatasetFiles, generate_candidate as candidate
+    failed = {"attempt": 999, "path_family": "line", "kind": "solver_failure", "solver": {"reason": "forced"},
+              "q_start": np.array([0.1, 0.2, 0.3]), "path_xy": np.zeros((11, 2)) + [0.4, 0.1],
+              "detour": {"category": "no_solution_found", "direct_ik_valid": False, "unreachable_waypoints": 0}}
+    _persist_failure(DatasetFiles(out), failed, cfg)
+    from data_generator import _read_rows, DETOUR_COLUMNS
+    rows, damaged = _read_rows(out / "detour_labels.csv", DETOUR_COLUMNS)
+    assert not damaged and any(r["attempt"] == "999" for r in rows)
+
+
 def test_rest_jerks_are_zero_for_a_stationary_robot():
     q = np.repeat(np.array([[0.2, -0.4, 0.35]]), 6, axis=0)
     assert rest_jerks(q, 0.1).shape == (7, 3)
