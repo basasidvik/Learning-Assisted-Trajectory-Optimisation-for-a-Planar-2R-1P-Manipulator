@@ -87,6 +87,20 @@ def test_proposal_term_pulls_solution_towards_proposal():
     assert trajectory_cost(q1, cfg.robot, cfg.weights) >= trajectory_cost(q0, cfg.robot, cfg.weights) - 1e-9
 
 
+def test_conventional_ik_tracks_the_path():
+    from ik_baselines import resolved_rate_ik
+    cfg = GenerationConfig(waypoints=21)
+    record = next(r for r in (generate_candidate(a, cfg) for a in range(1, 20)) if r["kind"] == "accepted")
+    path, q_start = record["path_xy"], record["q_start"]
+    plain = resolved_rate_ik(path, q_start, cfg.robot)
+    nulled = resolved_rate_ik(path, q_start, cfg.robot, null_space_gain=0.05)
+    for q in (plain, nulled):
+        np.testing.assert_allclose(q[0], q_start)
+        assert np.max(np.linalg.norm(forward_kinematics(q, cfg.robot.l1) - path, axis=1)) < 1e-6
+    # The null-space term only moves along the redundant direction: same path, different joints.
+    assert np.max(np.abs(plain - nulled)) > 1e-4
+
+
 def test_rest_jerks_are_zero_for_a_stationary_robot():
     q = np.repeat(np.array([[0.2, -0.4, 0.35]]), 6, axis=0)
     assert rest_jerks(q, 0.1).shape == (7, 3)

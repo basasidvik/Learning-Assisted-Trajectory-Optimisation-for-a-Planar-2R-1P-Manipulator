@@ -125,3 +125,21 @@ only as the starting guess and gives the optimum. On the 20k test split, larger
 λ_p trades trajectory cost for speed (λ_p = 1: ~25% faster, median cost +5%)
 with feasibility unaffected; it is a design choice, not something the
 optimiser can pick itself.
+
+## Baseline comparison (`ik_baselines.py`)
+
+Compares, on the same test tasks and with the same validator, two
+conventional waypoint-by-waypoint IK methods (weighted pseudo-inverse
+resolved-rate IK, with and without a null-space term for joint-limit margin
+and conditioning), the constrained optimiser from the IK warm start, and the
+hybrid planner (document objective 8).
+
+```bash
+.venv/bin/python ik_baselines.py compare --model results/jerk20k_theta1 --data data/generated_v3 --workers 14
+```
+
+On the 3,000 test tasks: conventional IK is ~20–30× faster (~10 ms) but only
+86–94% of its trajectories are valid, mostly because a joint reaches its limit
+and the arm is clipped off the path; it also costs 25–75% more at the median
+(worst 5%: 12–32×). Both trajectory-level methods are 100% valid at the
+optimum cost; the hybrid takes 0.20 s against 0.31 s for the optimiser alone.
