@@ -17,7 +17,50 @@ IK was 20–30× faster still but invalid on 6–14% of ordinary tasks and on 75
 of tasks that need a detour. Infeasible tasks are never presented as solved.
 
 All numbers come from the scripts in this repository; the commands are in
-`README.md`. Robot parameters are placeholders (section 9).
+`README.md` and section 10. Robot parameters are placeholders (section 9).
+What each file does is listed in the README ("Repository contents").
+
+## How the project developed
+
+The work went through these steps; each later section reports the final state.
+
+1. **Optimiser and data generator.** A constrained trajectory optimiser labels
+   training data; an independent validator accepts only feasible trajectories.
+   Early checks led to rest-to-rest motion and an optimiser-chosen final
+   posture (instead of a random one).
+2. **Jerk fix (dataset v2 → v3).** v2 trajectories jerked out of poorly
+   conditioned start postures at the acceleration limit; adding a jerk penalty
+   (v3) fixed it. The v2 labels were kept as negative examples (section 5).
+3. **Proposal networks.** A joint-space network first, then the θ₁-only network
+   that lies exactly on the path by construction (section 3), with fixed
+   train/validation/test splits and several seeds per experiment.
+4. **More data.** v3 was extended from 5,000 to 20,000 tasks, and matching jerky
+   labels were generated for the new tasks.
+5. **Planner.** NN proposal → optimisation → verification, with an IK fallback
+   and the λ_p proposal weight of the project document (section 6).
+6. **Baselines.** Conventional waypoint-by-waypoint IK and the optimiser alone,
+   on the same tasks and validator (section 4).
+7. **Hard tasks and detours.** A dataset of tasks that need a detour in joint
+   space, labelled by whether direct IK works and, for failures, whether the
+   path is provably unreachable; the network was retrained with it.
+8. **Infeasibility.** An exact reachability pre-check and a permitted path
+   deviation ε_p (section 8); a workspace study explains where and why tasks
+   are hard (section 7).
+
+## How to read the tables
+
+| Term | Meaning |
+|---|---|
+| **Valid** | The trajectory passes the independent validator: on the path (within 10 µm), within joint, velocity and acceleration limits, starting and stopping at rest. |
+| **Cost** | The optimiser's objective (effort + smoothness + jerk + conditioning + limit margin) relative to the dataset label, which is the optimiser's own solution. 1.00 = as good as the optimiser; lower is better. |
+| **κ (condition number)** | How evenly the arm can move its tip in every direction; 1 is ideal, large values mean some directions need large joint motion. |
+| **Start/stop acceleration ratio** | Acceleration in the first and last time step divided by the limit; 1.0 means the arm starts or stops as hard as allowed. |
+| **Jerk-prone tasks** | Tasks whose v2 (no jerk penalty) optimum started at the acceleration limit; used to test the jerk-related effects. |
+| **`needs_detour` / `direct_ok`** | Hard tasks where conventional IK fails / succeeds. |
+| **Fallback** | The planner retried from the IK start because refinement from the NN proposal failed. |
+| **with / without** | Networks trained with / without the jerky negative examples. |
+| **± and p** | Mean ± standard deviation over 5 training seeds; p is a Welch t-test between "with" and "without" (p < 0.05: unlikely to be chance). |
+| **Raw NN proposal** | The network's output before any optimisation; shown to measure the network itself, never used as a final answer by the planner. |
 
 ---
 
@@ -217,18 +260,27 @@ unsolved from the workspace-projection start.
 
 ## 10. Reproducing
 
+From a fresh clone (about 2–3 hours on a 16-core CPU with one GPU):
+
 ```bash
 .venv/bin/python data_generator.py generate --output data/generated_v3 --samples 20000 --workers 14
 .venv/bin/python data_generator.py generate --output data/generated_hard --difficulty hard --samples 10000 --workers 14
-.venv/bin/python jerk_pairs.py generate --v2 data/generated_v2 --v3 data/generated_v3 --output data/generated_v2_recipe_extra --workers 14
-.venv/bin/python train_models.py --data data/generated_v3 --jerk-data data/generated_v2 data/generated_v2_recipe_extra --extra-data data/generated_hard --output results/hard_theta1 --seeds 5 --jobs 4 --workers 14
+.venv/bin/python jerk_pairs.py generate --v3 data/generated_v3 --output data/generated_v2_recipe --workers 14
+.venv/bin/python train_models.py --data data/generated_v3 --jerk-data data/generated_v2_recipe --extra-data data/generated_hard --output results/hard_theta1 --seeds 5 --jobs 4 --workers 14
+.venv/bin/python planner.py export --model results/hard_theta1 --to trained_model
+.venv/bin/python ik_baselines.py compare --model trained_model --data data/generated_v3 --workers 14
 .venv/bin/python ik_baselines.py compare --model trained_model --data data/generated_v3 --tasks data/generated_hard --infeasible --workers 14
 .venv/bin/python planner.py precheck-eval --data data/generated_v3 data/generated_hard
 .venv/bin/python planner.py tolerance-eval --data data/generated_hard --workers 14
 .venv/bin/python workspace_study.py --hard data/generated_hard --workers 14
 ```
 
-The v2 dataset (jerky labels for the first 5,000 tasks) was produced by an
-earlier generator version; `jerk_pairs.py check` confirms the current code
-reproduces it exactly (300/300 tasks). The packaged planner model is in
-`trained_model/`.
+* **Datasets are deterministic:** regenerated samples match the ones used here
+  exactly (checked on samples from both datasets).
+* **Jerky labels:** the original v2 folder (first 5,000 tasks) came from an
+  earlier generator version; the current code reproduces it to within 1e-5
+  (`jerk_pairs.py check`: 300/300 tasks), so the fresh-clone command above
+  produces the same pairs.
+* **Training** on a GPU is not bit-for-bit deterministic; retrained networks
+  give results within the seed-to-seed spread reported here.
+* The packaged planner model used for sections 4 and 8 is in `trained_model/`.

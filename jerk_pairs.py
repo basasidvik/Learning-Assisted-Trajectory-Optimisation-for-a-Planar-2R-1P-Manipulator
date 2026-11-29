@@ -164,12 +164,27 @@ def _v3_tasks(v3_folder: Path) -> tuple[dict[str, Any], list[dict[str, str]]]:
     return load_dataset(v3_folder), rows
 
 
+def _recipe(args: argparse.Namespace) -> tuple[dg.GenerationConfig, int]:
+    """The v2 recipe settings and the last sample_id already covered by v2 data.
+
+    With an existing v2 folder its settings are used and only later tasks are
+    solved.  Without one (e.g. a fresh clone), the recipe is the v3 config with
+    the jerk weight set to 0 -- exactly what v2 was (check: 300/300 identical) --
+    and every v3 task is solved.
+    """
+    from dataclasses import replace
+    if args.v2 is not None:
+        v2 = load_dataset(args.v2)
+        return v2["config"], int(v2["sample_id"].max())
+    v3_cfg = dg._load_config(args.v3 / "config.json")
+    return replace(v3_cfg, weights=replace(v3_cfg.weights, jerk=0.0), dataset_version=2), 0
+
+
 def generate(args: argparse.Namespace) -> bool:
     import csv
     from dataclasses import asdict
-    v2 = load_dataset(args.v2)
     v3, v3_rows = _v3_tasks(args.v3)
-    cfg = v2["config"]
+    cfg, last_v2 = _recipe(args)
     if cfg.weights.jerk != 0.0:
         raise RuntimeError("v2 config loaded with a non-zero jerk weight; recipe would not be v2")
     files = dg.DatasetFiles(args.output)
@@ -201,7 +216,6 @@ def generate(args: argparse.Namespace) -> bool:
         if damaged or len(kept) != len(rows):
             dg._rewrite(files.trajectories, dg.TRAJECTORY_COLUMNS, kept)
 
-    last_v2 = int(v2["sample_id"].max())
     todo = [i for i, sid in enumerate(v3["sample_id"]) if sid > last_v2 and int(sid) not in done]
     print(f"{len(todo)} v3 tasks to solve with the v2 recipe ({len(done)} already done)", flush=True)
     tasks = [(int(v3["sample_id"][i]), int(v3["attempt"][i]), v3_rows[i]["path_family"],
@@ -224,10 +238,9 @@ def generate(args: argparse.Namespace) -> bool:
 
 def verify(args: argparse.Namespace) -> bool:
     """Automatic re-check of every saved recipe label against v3 and the v2 settings."""
-    v2 = load_dataset(args.v2)
     extra = load_dataset(args.output)
     v3 = load_dataset(args.v3)
-    cfg = v2["config"]
+    cfg, last_v2 = _recipe(args)
     index_v3 = {int(s): i for i, s in enumerate(v3["sample_id"])}
     with (args.output / "samples.csv").open(newline="", encoding="utf-8") as handle:
         import csv
@@ -254,14 +267,13 @@ def verify(args: argparse.Namespace) -> bool:
     failures = 0
     if (args.output / "failures.csv").exists():
         failures = sum(1 for _ in (args.output / "failures.csv").open(encoding="utf-8")) - 1
-    expected = int((v3["sample_id"] > v2["sample_id"].max()).sum())
+    expected = int((v3["sample_id"] > last_v2).sum())
     if len(extra["sample_id"]) + failures != expected:
         problems.append(f"{len(extra['sample_id'])} labels + {failures} failures != {expected} new v3 tasks")
     report = {
         "labels": int(len(ratios)), "failures": failures, "new_v3_tasks": expected,
         "jerky_labels": int((ratios >= JERK_THRESHOLD).sum()),
         "jerky_share": float((ratios >= JERK_THRESHOLD).mean()) if len(ratios) else 0.0,
-        "original_v2_jerky": int((v2["boundary_ratio"] >= JERK_THRESHOLD).sum()),
         "problems": problems[:20], "problem_count": len(problems),
         "verdict": "PASS" if not problems else "FAIL",
     }
@@ -282,7 +294,9 @@ def main() -> None:
     for name, helptext in (("generate", "solve all new v3 tasks with the v2 recipe, then verify"),
                            ("verify", "automatically re-check saved recipe labels")):
         p = sub.add_parser(name, help=helptext)
-        p.add_argument("--v2", type=Path, required=True)
+        p.add_argument("--v2", type=Path, default=None,
+                       help="existing v2 folder (optional): reuse its labels and solve only later tasks; "
+                            "without it every v3 task is solved with the v2 recipe")
         p.add_argument("--v3", type=Path, required=True)
         p.add_argument("--output", type=Path, required=True)
         p.add_argument("--workers", type=int, default=8)
