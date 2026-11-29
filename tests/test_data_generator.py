@@ -135,6 +135,19 @@ def test_hard_dataset_is_labelled_and_inspectable(tmp_path):
     assert not damaged and any(r["attempt"] == "999" for r in rows)
 
 
+def test_precheck_rejects_unreachable_path_before_solving():
+    from planner import feasibility_precheck
+    robot = RobotConfig()
+    cfg = GenerationConfig(waypoints=21)
+    record = next(r for r in (generate_candidate(a, cfg) for a in range(1, 20)) if r["kind"] == "accepted")
+    ok = feasibility_precheck(record["path_xy"], robot)
+    assert ok["possibly_feasible"] and ok["unreachable_waypoints"] == []
+    path = record["path_xy"].copy()
+    path[10] = [2.0, 0.0]  # far outside the workspace
+    bad = feasibility_precheck(path, robot)
+    assert not bad["possibly_feasible"] and bad["unreachable_waypoints"] == [10]
+
+
 def test_rest_jerks_are_zero_for_a_stationary_robot():
     q = np.repeat(np.array([[0.2, -0.4, 0.35]]), 6, axis=0)
     assert rest_jerks(q, 0.1).shape == (7, 3)

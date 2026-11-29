@@ -157,6 +157,15 @@ def make_split(n: int, cfg: TrainConfig) -> Array:
     return split
 
 
+def split_rows(model_dir: Path, dataset: Path, split: str = "test") -> list[dict[str, str]]:
+    """Rows of a model's split.csv for one dataset (sample_ids repeat across combined datasets)."""
+    with (Path(model_dir) / "split.csv").open(newline="", encoding="utf-8") as handle:
+        rows = [r for r in csv.DictReader(handle) if r["split"] == split]
+    if rows and "source" in rows[0]:
+        rows = [r for r in rows if r["source"] == Path(dataset).name]
+    return rows
+
+
 def features(q_start: Array, path: Array) -> Array:
     """NN input: start configuration + full Cartesian path."""
     return np.concatenate((q_start, path.reshape(len(path), -1)), axis=1)
@@ -434,8 +443,17 @@ def _write_csv(path: Path, rows: list[dict[str, Any]]) -> None:
         writer.writerows(rows)
 
 
-def summarise(per_sample: list[dict[str, Any]]) -> list[dict[str, Any]]:
-    """Per model: mean +/- std across seeds of per-seed aggregates, for all and hard test tasks."""
+def _in_subset(row: dict[str, Any], subset: str) -> bool:
+    if subset == "all":
+        return True
+    if subset == "jerk_prone":
+        return bool(row["jerk_prone"])
+    return subset.startswith("source:") and row.get("source") == subset[len("source:"):]
+
+
+def summarise(per_sample: list[dict[str, Any]], subsets: list[str] | None = None) -> list[dict[str, Any]]:
+    """Per model: mean +/- std across seeds of per-seed aggregates, per subset of test tasks."""
+    subsets = subsets or ["all", "jerk_prone"]
     from scipy import stats
     metrics = {
         "raw_label_rms": np.mean, "raw_tracking_error_mm": np.mean,
@@ -446,8 +464,8 @@ def summarise(per_sample: list[dict[str, Any]]) -> list[dict[str, Any]]:
         "refined_cost_ratio": np.nanmedian,
     }
     groups: dict[tuple, dict[str, list[float]]] = {}
-    for subset in ("all", "jerk_prone"):
-        rows = [r for r in per_sample if subset == "all" or r["jerk_prone"]]
+    for subset in subsets:
+        rows = [r for r in per_sample if _in_subset(r, subset)]
         by_run: dict[tuple, list[dict[str, Any]]] = {}
         for r in rows:
             by_run.setdefault((r["model"], r["seed"]), []).append(r)
@@ -469,7 +487,7 @@ def summarise(per_sample: list[dict[str, Any]]) -> list[dict[str, Any]]:
             row[f"{name}_std"] = float(np.std(series, ddof=1)) if len(series) > 1 else 0.0
         summary.append(row)
     # Welch t-test, "with" vs "without", per metric and subset.
-    for subset in ("all", "jerk_prone"):
+    for subset in subsets:
         a, b = groups.get((subset, "with")), groups.get((subset, "without"))
         if not a or not b or len(a["refined_valid"]) < 2:
             continue
@@ -498,13 +516,27 @@ def run(args: argparse.Namespace) -> None:
                                                encoding="utf-8")
     gen_cfg = v3["config"]
     pair = match_jerk_pairs(v3, v2, cfg.jerk_threshold)
+    split = make_split(len(v3["sample_id"]), cfg)
+    source = np.full(len(v3["sample_id"]), args.data.name)
+    # Extra datasets (e.g. the hard tasks): each keeps its own fixed split, so their
+    # test tasks are the same ones scored before retraining.  They have no jerk pairs.
+    for folder in args.extra_data:
+        extra = load_dataset(folder)
+        same = (extra["config"].robot == gen_cfg.robot and extra["config"].weights == gen_cfg.weights
+                and extra["q"].shape[1] == v3["q"].shape[1])
+        if not same:
+            raise RuntimeError(f"{folder} was generated with a different robot, objective or waypoint count")
+        for key in ("sample_id", "attempt", "boundary_ratio", "path", "q"):
+            v3[key] = np.concatenate((v3[key], extra[key]))
+        pair = np.concatenate((pair, np.full(len(extra["sample_id"]), -1)))
+        split = np.concatenate((split, make_split(len(extra["sample_id"]), cfg)))
+        source = np.concatenate((source, np.full(len(extra["sample_id"]), folder.name)))
     n = len(v3["sample_id"])
-    split = make_split(n, cfg)
     with (out / "split.csv").open("w", newline="", encoding="utf-8") as handle:
         writer = csv.writer(handle)
-        writer.writerow(["sample_id", "split", "has_v2_jerk_pair"])
-        for sid, s, p in zip(v3["sample_id"], split, pair):
-            writer.writerow([sid, ("train", "validation", "test")[s], int(p >= 0)])
+        writer.writerow(["sample_id", "split", "has_v2_jerk_pair", "source"])
+        for sid, s, p, src in zip(v3["sample_id"], split, pair, source):
+            writer.writerow([sid, ("train", "validation", "test")[s], int(p >= 0), src])
 
     q = v3["q"]
     scale = np.asarray(gen_cfg.robot.q_scale)
@@ -575,7 +607,8 @@ def run(args: argparse.Namespace) -> None:
     with ProcessPoolExecutor(max_workers=args.workers) as pool:
         refined = list(pool.map(refine_task, tasks, chunksize=16))
     for (model, seed, i, raw), result in zip(owners, refined):
-        row = {"model": model, "seed": seed, "sample_id": int(v3["sample_id"][test[i]]), "jerk_prone": bool(hard[i]),
+        row = {"model": model, "seed": seed, "source": str(source[test[i]]),
+               "sample_id": int(v3["sample_id"][test[i]]), "jerk_prone": bool(hard[i]),
                "start_condition_number": float(kappa_start[test[i]])}
         row.update(raw or {k: float("nan") for k in ("raw_label_rms", "raw_tracking_error_mm",
                                                       "raw_within_motion_limits", "raw_start_stop_accel_ratio",
@@ -583,12 +616,15 @@ def run(args: argparse.Namespace) -> None:
         row.update(result)
         per_sample.append(row)
     _write_csv(out / "test_per_sample.csv", per_sample)
-    summary = summarise(per_sample)
+    subsets = ["all", "jerk_prone"]
+    if args.extra_data:
+        subsets += [f"source:{folder.name}" for folder in [args.data, *args.extra_data]]
+    summary = summarise(per_sample, subsets)
     _write_csv(out / "summary.csv", summary)
-    print_report(summary)
+    print_report(summary, subsets)
 
 
-def print_report(summary: list[dict[str, Any]]) -> None:
+def print_report(summary: list[dict[str, Any]], subsets: list[str] | None = None) -> None:
     labels = [
         ("raw_label_rms", "NN: label error (RMS, scaled)", "{:.4f}"),
         ("raw_tracking_error_mm", "NN: max path error per task (mm)", "{:.2f}"),
@@ -603,7 +639,7 @@ def print_report(summary: list[dict[str, Any]]) -> None:
         ("refine_seconds", "Refined: solve seconds (median)", "{:.3f}"),
         ("refined_cost_ratio", "Refined: cost / optimiser label (median)", "{:.4f}"),
     ]
-    for subset in ("all", "jerk_prone"):
+    for subset in subsets or ["all", "jerk_prone"]:
         rows = {r["model"]: r for r in summary if r["subset"] == subset}
         if not rows:
             continue
@@ -626,6 +662,8 @@ def main() -> None:
     parser.add_argument("--data", type=Path, required=True, help="v3 dataset folder")
     parser.add_argument("--jerk-data", type=Path, nargs="+", required=True,
                         help="one or more folders with jerky (v2-recipe) labels, keyed by v3 sample_id")
+    parser.add_argument("--extra-data", type=Path, nargs="*", default=[],
+                        help="additional labelled datasets (e.g. data/generated_hard), each with its own fixed split")
     parser.add_argument("--output", type=Path, required=True)
     parser.add_argument("--seeds", type=int, default=5)
     parser.add_argument("--epochs", type=int, default=TrainConfig.epochs)

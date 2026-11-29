@@ -135,6 +135,21 @@ model's best-validation seed.
 .venv/bin/python planner.py sweep --model results/jerk20k_theta1 --data data/generated_v3 --workers 14
 ```
 
+### Feasibility pre-check
+
+Before any solving, the planner checks exactly whether every waypoint lies in
+the reachable workspace within the joint limits (θ₁ sweep with exact IK,
+~2 ms). A path that leaves the workspace is reported infeasible immediately,
+with the unreachable waypoints named, instead of after ~3–6 s of failed
+solving. On all 30,000 solved v3 and hard samples it rejected none; it caught
+all 674 `unreachable_path` hard attempts and all 49 failed v3 attempts. Tasks
+that pass can still be infeasible for velocity/acceleration reasons, which the
+optimiser decides. `--no-precheck` disables it.
+
+```bash
+.venv/bin/python planner.py precheck-eval --data data/generated_v3 data/generated_hard
+```
+
 `--proposal-weight` (λ_p, default 0) adds λ_p·Σ‖S_q(q_k − q̂_k)‖² to the refinement
 objective, so the result stays near the NN proposal q̂; hard constraints are
 unchanged and the IK fallback always uses λ_p = 0. λ_p = 0 uses the proposal

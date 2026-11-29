@@ -53,7 +53,7 @@ Array = np.ndarray
 @dataclass
 class PlanResult:
     trajectory: Array | None            # (n, 3) feasible trajectory, or None if infeasible
-    proposal: Array                     # (n, 3) raw NN proposal (for diagnostics only)
+    proposal: Array | None              # (n, 3) raw NN proposal (diagnostics only); None if pre-check rejected
     info: dict[str, Any] = field(default_factory=dict)
 
     @property
@@ -61,14 +61,31 @@ class PlanResult:
         return self.trajectory is not None
 
 
+def feasibility_precheck(path: Array, robot: dg.RobotConfig) -> dict[str, Any]:
+    """Exact geometric feasibility check, run before any solving (~2 ms).
+
+    A task is infeasible for certain if any waypoint lies outside the reachable
+    workspace within the joint limits.  The check never rejects a feasible
+    task (0 false rejects on all 30,000 v3 and hard samples) and catches every
+    unreachable path; tasks that pass may still turn out infeasible for
+    velocity/acceleration reasons, which only the optimiser can decide.
+    """
+    started = time.perf_counter()
+    reachable = dg.reachable_waypoints(np.asarray(path, dtype=float), robot)
+    return {"possibly_feasible": bool(reachable.all()),
+            "unreachable_waypoints": [int(k) for k in np.where(~reachable)[0]],
+            "seconds": time.perf_counter() - started}
+
+
 class Planner:
     """Loads one trained model and plans trajectories with it."""
 
     def __init__(self, model_dir: Path, model: str = "with", seed: int | None = None,
                  generator_config: Path | None = None, device: str | None = None,
-                 proposal_weight: float = 0.0) -> None:
+                 proposal_weight: float = 0.0, precheck: bool = True) -> None:
         import torch
         self.proposal_weight = proposal_weight  # lambda_p: pull of the refinement towards the proposal
+        self.precheck = precheck                # exact reachability check before solving
         self.model_dir = Path(model_dir)
         self.cfg = tm.TrainConfig(**json.loads((self.model_dir / "train_config.json").read_text(encoding="utf-8")))
         config_path = generator_config or self.model_dir / "generator_config.json"
@@ -131,6 +148,13 @@ class Planner:
         q_start, path = np.asarray(q_start, dtype=float), np.asarray(path, dtype=float)
         self.check_task(q_start, path)
         started = time.perf_counter()
+        if self.precheck:
+            check = feasibility_precheck(path, self.gen_cfg.robot)
+            if not check["possibly_feasible"]:
+                return PlanResult(None, None, {
+                    "source": "precheck", "infeasible_reason": "path leaves the reachable workspace",
+                    "unreachable_waypoints": check["unreachable_waypoints"],
+                    "total_seconds": time.perf_counter() - started, "fallback_used": False, "iterations": 0})
         proposal = self.propose(q_start, path)[0]
         proposal_seconds = time.perf_counter() - started
         q, info = tm.refine_with_fallback(path, q_start, proposal, self.gen_cfg, self.proposal_weight)
@@ -173,8 +197,7 @@ def _ik_job(job: tuple) -> float:
 def sweep(args: argparse.Namespace) -> bool:
     """Try several lambda_p values for both models on the test split; one summary row each."""
     data = tm.load_dataset(args.data)
-    with (args.model / "split.csv").open(newline="", encoding="utf-8") as handle:
-        split_rows = [r for r in csv.DictReader(handle) if r["split"] == "test"]
+    split_rows = tm.split_rows(args.model, args.data)
     test_ids = {int(r["sample_id"]) for r in split_rows}
     jerk_prone = {int(r["sample_id"]) for r in split_rows if r.get("has_v2_jerk_pair") == "1"}
     idx = np.array([i for i, s in enumerate(data["sample_id"]) if int(s) in test_ids])
@@ -234,8 +257,7 @@ def evaluate(args: argparse.Namespace) -> bool:
     planner = Planner(args.model, args.which, args.seed, args.data / "config.json",
                       proposal_weight=args.proposal_weight)
     data = tm.load_dataset(args.data)
-    with (args.model / "split.csv").open(newline="", encoding="utf-8") as handle:
-        test_ids = {int(r["sample_id"]) for r in csv.DictReader(handle) if r["split"] == "test"}
+    test_ids = {int(r["sample_id"]) for r in tm.split_rows(args.model, args.data)}
     idx = np.array([i for i, s in enumerate(data["sample_id"]) if int(s) in test_ids])
     print(f"planner {planner.model_name}_seed{planner.seed} ({planner.cfg.output_mode}) on "
           f"{len(idx)} test tasks ...", flush=True)
@@ -274,16 +296,60 @@ def evaluate(args: argparse.Namespace) -> bool:
     return report["infeasible_reported"] == 0
 
 
+def precheck_eval(args: argparse.Namespace) -> bool:
+    """Confusion table of the pre-check: every accepted sample must pass; failures by label."""
+    rows: list[dict[str, Any]] = []
+    for folder in args.data:
+        cfg = dg._load_config(folder / "config.json")
+        data = tm.load_dataset(folder)
+        for i, sid in enumerate(data["sample_id"]):
+            check = feasibility_precheck(data["path"][i], cfg.robot)
+            rows.append({"dataset": folder.name, "id": int(sid), "truth": "feasible (solved)",
+                         "precheck_pass": check["possibly_feasible"], "seconds": check["seconds"]})
+        labels = {}
+        if (folder / "detour_labels.csv").exists():
+            with (folder / "detour_labels.csv").open(newline="", encoding="utf-8") as handle:
+                labels = {r["attempt"]: r["category"] for r in csv.DictReader(handle) if not r["sample_id"]}
+        paths: dict[str, list[list[float]]] = {}
+        if (folder / "failure_paths.csv").exists():
+            with (folder / "failure_paths.csv").open(newline="", encoding="utf-8") as handle:
+                for r in csv.DictReader(handle):
+                    paths.setdefault(r["attempt"], []).append([float(r["x_d"]), float(r["y_d"])])
+        for attempt, path in paths.items():
+            check = feasibility_precheck(np.array(path), cfg.robot)
+            rows.append({"dataset": folder.name, "id": int(attempt),
+                         "truth": labels.get(attempt, "failed (unlabelled)"),
+                         "precheck_pass": check["possibly_feasible"], "seconds": check["seconds"]})
+    args.output.mkdir(parents=True, exist_ok=True)
+    tm._write_csv(args.output / "precheck_per_task.csv", rows)
+    table = []
+    for truth in sorted({r["truth"] for r in rows}):
+        sel = [r for r in rows if r["truth"] == truth]
+        table.append({"truth": truth, "tasks": len(sel), "rejected_by_precheck": sum(not r["precheck_pass"] for r in sel),
+                      "passed_to_planner": sum(r["precheck_pass"] for r in sel),
+                      "median_ms": 1000 * float(np.median([r["seconds"] for r in sel]))})
+    tm._write_csv(args.output / "precheck_summary.csv", table)
+    print(f"{'ground truth':28s} {'tasks':>7s} {'rejected':>9s} {'passed':>7s} {'ms':>6s}")
+    for t in table:
+        print(f"{t['truth']:28s} {t['tasks']:7d} {t['rejected_by_precheck']:9d} {t['passed_to_planner']:7d} "
+              f"{t['median_ms']:6.2f}")
+    false_rejects = sum(t["rejected_by_precheck"] for t in table if t["truth"] == "feasible (solved)")
+    missed_unreachable = sum(t["passed_to_planner"] for t in table if t["truth"] == "unreachable_path")
+    print(f"false rejects of solvable tasks: {false_rejects}; unreachable paths missed: {missed_unreachable}")
+    return false_rejects == 0 and missed_unreachable == 0
+
+
 def plan_command(args: argparse.Namespace) -> bool:
     planner = Planner(args.model, args.which, args.seed, args.data / "config.json" if args.data else None,
-                      proposal_weight=args.proposal_weight)
+                      proposal_weight=args.proposal_weight, precheck=not args.no_precheck)
     with args.path.open(newline="", encoding="utf-8") as handle:
         path = np.array([[float(r["x_d"]), float(r["y_d"])] for r in csv.DictReader(handle)])
     result = planner.plan(np.array(args.start), path)
     info = {k: v for k, v in result.info.items() if k != "metrics"}
     if not result.feasible:
         print(json.dumps({"feasible": False, **info}, indent=2, default=float))
-        print("No feasible trajectory found: the task is reported infeasible.")
+        reason = result.info.get("infeasible_reason", "the optimiser found no valid trajectory")
+        print(f"No feasible trajectory: {reason}. The task is reported infeasible.")
         return False
     dt = planner.gen_cfg.robot.dt
     rows = [{"k": k, "t": k * dt, "x_d": path[k, 0], "y_d": path[k, 1], "theta1": q[0], "theta2": q[1], "l2": q[2]}
@@ -306,6 +372,11 @@ def main() -> None:
         p.add_argument("--seed", type=int, default=None, help="default: best validation seed")
         p.add_argument("--proposal-weight", type=float, default=0.0,
                        help="lambda_p: how strongly refinement stays near the NN proposal (0 = starting guess only)")
+        p.add_argument("--no-precheck", action="store_true",
+                       help="skip the exact reachability check before solving")
+    pc = sub.add_parser("precheck-eval", help="measure the feasibility pre-check on whole datasets")
+    pc.add_argument("--data", type=Path, nargs="+", required=True)
+    pc.add_argument("--output", type=Path, default=Path("results/precheck_eval"))
     sw = sub.add_parser("sweep", help="compare lambda_p values for both models on the test split")
     sw.add_argument("--model", type=Path, required=True)
     sw.add_argument("--data", type=Path, required=True)
@@ -323,7 +394,8 @@ def main() -> None:
     ev.add_argument("--workers", type=int, default=8)
     ev.add_argument("--output", type=Path, default=None)
     args = parser.parse_args()
-    ok = {"plan": plan_command, "evaluate": evaluate, "sweep": sweep}[args.command](args)
+    ok = {"plan": plan_command, "evaluate": evaluate, "sweep": sweep,
+          "precheck-eval": precheck_eval}[args.command](args)
     sys.exit(0 if ok else 1)
 
 
